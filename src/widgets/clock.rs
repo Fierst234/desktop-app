@@ -53,13 +53,19 @@ impl WidgetHandler for Clock {
 
         p.fill(rc, bg);
 
+        // Блок времени и даты центрируется по вертикали в карточке.
+        let has_date = ctx.cfg.opt_bool("date");
+        let h = rc.bottom - rc.top;
+        let block_h = p.sc(if has_date { 70 } else { 48 });
+        let y0 = rc.top + ((h - block_h) / 2).max(p.sc(4));
+
         let seconds = ctx.cfg.opt_bool("seconds");
         let s = if seconds {
             format!("{:02}:{:02}:{:02}", t.h, t.mi, t.s)
         } else {
             format!("{:02}:{:02}", t.h, t.mi)
         };
-        let rc_time = win::rect(rc.left, rc.top + p.sc(14), rc.right - rc.left, p.sc(48));
+        let rc_time = win::rect(rc.left, y0, rc.right - rc.left, p.sc(48));
         p.text(
             &rc_time,
             &s,
@@ -69,7 +75,7 @@ impl WidgetHandler for Clock {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
 
-        if ctx.cfg.opt_bool("date") {
+        if has_date {
             let d = format!(
                 "{}, {} {}",
                 WDAYS[t.wd as usize],
@@ -78,7 +84,7 @@ impl WidgetHandler for Clock {
             );
             let rc_date = win::rect(
                 rc.left,
-                rc.top + p.sc(66),
+                y0 + p.sc(52),
                 rc.right - rc.left,
                 p.sc(18),
             );

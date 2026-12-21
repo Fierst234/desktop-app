@@ -203,7 +203,7 @@ impl WidgetHandler for Tasks {
 
         // список задач
         let top = top_rc + p.sc(HDR);
-        let bottom = input_y - p.sc(4);
+        let bottom = (input_y - p.sc(4)).max(top);
         self.rows.clear();
         let row_h = p.sc(ROW);
         let total = row_h * items.len() as i32;

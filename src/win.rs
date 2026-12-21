@@ -41,8 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, HMENU, MB_ICONERROR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MENU_ITEM_FLAGS,
     MessageBoxW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
     SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WNDCLASSEXW, WS_CHILD,
-    WS_VISIBLE, WINDOW_EX_STYLE,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WINDOWPOS, WNDCLASSEXW,
+    WS_CHILD, WS_VISIBLE, WINDOW_EX_STYLE, HWND_BOTTOM, SWP_NOMOVE, SWP_NOSIZE,
 };
 
 // ---------- строки ----------
@@ -162,6 +162,46 @@ pub fn hinst() -> HINSTANCE {
 }
 
 // ---------- геометрия ----------
+
+/// Сдвинуть окно в самый низ z-порядка, не активируя и не меняя размеры.
+pub fn send_to_bottom(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Принудительно опустить окно вниз в ответ на WM_WINDOWPOSCHANGING.
+pub fn force_bottom_pos(lp: LPARAM) {
+    let pos = lp.0 as *mut WINDOWPOS;
+    if pos.is_null() {
+        return;
+    }
+    unsafe {
+        (*pos).hwndInsertAfter = HWND_BOTTOM;
+        (*pos).flags |= SWP_NOACTIVATE;
+    }
+}
+
+/// Сделать окно активным (нужно для ввода текста в дочерние EDIT).
+pub fn foreground(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
 
 pub fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT {

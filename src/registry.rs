@@ -108,12 +108,6 @@ pub trait WidgetHandler {
     /// Пересчёт раскладки: передвинуть дочерние контролы под `ctx.card`.
     fn on_layout(&mut self, _ctx: &mut Ctx) {}
 
-    /// Желаемая высота карточки в логических единицах 96 DPI
-    /// (`None` — взять `WidgetKind::size.1`).
-    fn desired_height(&self, _cfg: &WidgetConfig) -> Option<i32> {
-        None
-    }
-
     /// Виджет убран с панели (убери дочерние контролы; окна виджета больше нет).
     fn on_destroy(&mut self, _ctx: &mut Ctx) {}
 }

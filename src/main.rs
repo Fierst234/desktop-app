@@ -58,10 +58,14 @@ const CTRL_BASE_MAX: usize = 64000;
 
 // ---- раскладка карточек (логические единицы 96 DPI) ----
 const LAYOUT_MARGIN: i32 = 20;
+const LAYOUT_TOP: i32 = 32;
 const LAYOUT_GAP: i32 = 14;
-const COL_MIN: i32 = 340;
-const COLS_MIN: i32 = 2;
+const CARD_MIN_W: i32 = 180;
 const COLS_MAX: i32 = 6;
+
+// Уведомления EDIT о получении/потере фокуса (WM_COMMAND, старшее слово).
+const EN_SETFOCUS: usize = 0x0100;
+const EN_KILLFOCUS: usize = 0x0200;
 
 // ---------------------------------------------------------------- App
 
@@ -80,12 +84,12 @@ pub struct PanelState {
     pub hover: Option<u64>,
     pub hover_pos: (i32, i32),
     pub hover_close: bool,
-    pub scroll: i32,
-    pub max_scroll: i32,
     /// Акрил/стекло включился (иначе панель заливает фон сплошным цветом).
     pub acrylic: bool,
     pub rmenu_done: bool,
     pub rmenu_target: Option<u64>,
+    /// Панель временно поднята для ввода текста (фокус в EDIT).
+    pub input_active: bool,
 }
 
 impl Default for PanelState {
@@ -96,11 +100,10 @@ impl Default for PanelState {
             hover: None,
             hover_pos: (0, 0),
             hover_close: false,
-            scroll: 0,
-            max_scroll: 0,
             acrylic: false,
             rmenu_done: false,
             rmenu_target: None,
+            input_active: false,
         }
     }
 }
@@ -211,62 +214,39 @@ impl App {
         let w = (client.right - client.left).max(1);
         let h = (client.bottom - client.top).max(1);
 
-        let margin = win::sc(LAYOUT_MARGIN, dpi);
-        let gap = win::sc(LAYOUT_GAP, dpi);
-        let inner_w = (w - 2 * margin).max(1);
-        // Логическая ширина панели для выбора числа колонок.
-        let w_log = (w as f64) * 96.0 / dpi as f64;
-        let cols = (((w_log - (LAYOUT_MARGIN * 2) as f64)
-            / (COL_MIN + LAYOUT_GAP) as f64)
-            .floor() as i32)
-            .clamp(COLS_MIN, COLS_MAX);
-        let col_w = ((inner_w - (cols - 1) * gap) / cols).max(win::sc(80, dpi));
-
-        // (id, x, высота, y) — координаты без учёта прокрутки.
-        let mut meta: Vec<(u64, i32, i32, i32)> = Vec::with_capacity(self.widgets.len());
+        let n = self.widgets.len();
+        let mut ids: Vec<u64> = Vec::with_capacity(n);
         for wref in &self.widgets {
-            let i = match wref.try_borrow() {
-                Ok(i) => i,
-                Err(_) => continue,
-            };
-            let h_log = i
-                .handler
-                .desired_height(&i.cfg)
-                .unwrap_or(i.kind.size.1)
-                .max(40);
-            let h_px = win::sc(h_log, dpi);
-            meta.push((i.cfg.id, 0, h_px, 0));
-        }
-
-        // Раскладка по рядам: карточки слева направо с переносом.
-        let cols = cols as usize;
-        let mut row_y = margin;
-        let mut idx = 0usize;
-        while idx < meta.len() {
-            let end = (idx + cols).min(meta.len());
-            let row_h = meta[idx..end].iter().map(|m| m.2).max().unwrap_or(0);
-            for (j, m) in meta[idx..end].iter_mut().enumerate() {
-                m.1 = margin + j as i32 * (col_w + gap);
-                m.3 = row_y;
+            if let Ok(i) = wref.try_borrow() {
+                ids.push(i.cfg.id);
             }
-            row_y += row_h + gap;
-            idx = end;
         }
-        let content_h = if meta.is_empty() {
-            margin * 2
-        } else {
-            row_y - gap + margin
-        };
-        self.panel_state.max_scroll = (content_h - h).max(0);
-        let scroll = self
-            .panel_state
-            .scroll
-            .clamp(0, self.panel_state.max_scroll);
-        self.panel_state.scroll = scroll;
 
-        let mut cards = Vec::with_capacity(meta.len());
-        for (id, x, ch, y) in meta {
-            cards.push((id, win::rect(x, y - scroll, col_w, ch)));
+        let mut cards = Vec::with_capacity(ids.len());
+        if !ids.is_empty() {
+            // Uniform-сетка: все карточки одного размера и всегда в пределах панели.
+            let n = ids.len() as i32;
+            let w_log = (w as f64) * 96.0 / dpi as f64;
+            let cols = (n as f64).sqrt().ceil() as i32;
+            let max_cols_w = ((w_log - 2.0 * LAYOUT_MARGIN as f64 + LAYOUT_GAP as f64)
+                / (CARD_MIN_W + LAYOUT_GAP) as f64)
+                .floor() as i32;
+            let cols = cols.min(COLS_MAX).min(max_cols_w).max(1);
+            let rows = (n + cols - 1) / cols;
+
+            let margin = win::sc(LAYOUT_MARGIN, dpi);
+            let top = win::sc(LAYOUT_TOP, dpi);
+            let gap = win::sc(LAYOUT_GAP, dpi);
+            let card_w = ((w - 2 * margin - (cols - 1) * gap) / cols).max(1);
+            let card_h = ((h - top - margin - (rows - 1) * gap) / rows).max(1);
+
+            for (i, id) in ids.into_iter().enumerate() {
+                let col = (i as i32) % cols;
+                let row = (i as i32) / cols;
+                let x = margin + col * (card_w + gap);
+                let y = top + row * (card_h + gap);
+                cards.push((id, win::rect(x, y, card_w, card_h)));
+            }
         }
         self.panel_state.cards = cards;
     }
@@ -484,6 +464,9 @@ pub fn set_panel_visible(show: bool) {
     if let Some(p) = panel {
         if hidden != !show {
             win::show_window(p, show);
+            if show {
+                win::send_to_bottom(p);
+            }
             with_app(|app| {
                 app.panel_cfg.hidden = !show;
                 app.save();
@@ -643,28 +626,7 @@ unsafe fn paint_panel(hwnd: HWND, hdc: HDC) {
         }
     }
 
-    // Индикатор прокрутки панели, если контент выше окна.
-    let (max_scroll, scroll) = with_app(|app| (app.panel_state.max_scroll, app.panel_state.scroll));
-    if max_scroll > 0 {
-        let h = (client.bottom - client.top).max(1);
-        let content = h + max_scroll;
-        let thumb_h = (h * h / content).max(win::sc(24, dpi)).min(h);
-        let track_top = win::sc(8, dpi);
-        let track_h = (h - win::sc(16, dpi)).max(1);
-        let thumb_y = track_top + scroll * (track_h - thumb_h).max(0) / max_scroll.max(1);
-        let thumb = win::rect(
-            client.right - win::sc(6, dpi),
-            thumb_y,
-            win::sc(3, dpi),
-            thumb_h,
-        );
-        win::fill_rounded(
-            hdc,
-            &thumb,
-            win::blend(win::PANEL_BG, win::LIGHT_TEXT, 0.35),
-            win::sc(2, dpi),
-        );
-    }
+    // Индикатор прокрутки панели не нужен: сетка всегда в пределах панели.
 }
 
 // ------------------------------------------------------- окно панели
@@ -810,21 +772,10 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let raw = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
                 let (sx, sy) = win::lp_xy(lp);
                 let (x, y) = win::screen_to_client(hwnd, sx, sy);
+                // Колесо маршрутизируется только карточке под курсором
+                // (свою внутреннюю прокрутку ведут сами виджеты).
                 if let Some(id) = with_app(|app| app.card_at(x, y)) {
                     panel_dispatch(id, |ctx, h| h.on_wheel(ctx, raw > 0));
-                } else {
-                    let dpi = with_app(|app| app.panel_state.dpi.max(96));
-                    let step = win::sc(60, dpi);
-                    let changed = with_app(|app| {
-                        let st = &mut app.panel_state;
-                        let old = st.scroll;
-                        let next = st.scroll + if raw > 0 { -step } else { step };
-                        st.scroll = next.clamp(0, st.max_scroll);
-                        st.scroll != old
-                    });
-                    if changed {
-                        relayout();
-                    }
                 }
                 LRESULT(0)
             }
@@ -834,7 +785,32 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if let Some((wid, local)) = with_app(|app| app.route_ctrl(gid)) {
                     panel_dispatch(wid, |ctx, h| h.on_command(ctx, local, code));
                 }
+                // Ввод текста: EDIT получил фокус — поднимаем панель поверх окон;
+                // потерял фокус — возвращаем на слой рабочего стола (вне borrow App).
+                if code == EN_SETFOCUS {
+                    with_app(|app| app.panel_state.input_active = true);
+                    win::foreground(hwnd);
+                } else if code == EN_KILLFOCUS {
+                    with_app(|app| app.panel_state.input_active = false);
+                    win::send_to_bottom(hwnd);
+                }
                 LRESULT(0)
+            }
+            WM_WINDOWPOSCHANGING => {
+                // Пока нет активного ввода, панель всегда тонет под окна.
+                let active = with_app(|app| app.panel_state.input_active);
+                if !active {
+                    win::force_bottom_pos(lp);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_ACTIVATE => {
+                // Потеря активации (клик мимо, переключение окна) — снова вниз.
+                if (wp.0 & 0xFFFF) == 0 {
+                    with_app(|app| app.panel_state.input_active = false);
+                    win::send_to_bottom(hwnd);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_DRAWITEM => {
                 let dis = lp.0 as *mut DRAWITEMSTRUCT;
@@ -1201,7 +1177,7 @@ fn main() {
     let title = win::to_wide("");
     let panel = unsafe {
         CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             PCWSTR(class.as_ptr()),
             PCWSTR(title.as_ptr()),
             WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
@@ -1223,6 +1199,8 @@ fn main() {
             app.panel_state.acrylic = acrylic;
             app.panel_state.dpi = win::dpi_of(panel).max(96);
         });
+        // Панель живёт на слое рабочего стола — под всеми окнами.
+        win::send_to_bottom(panel);
         win::start_timer(panel, 1, 500);
         if saved.panel.hidden {
             win::show_window(panel, false);

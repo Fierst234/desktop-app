@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CHILD, WS_VISIBLE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
-use crate::config::{AppItem, WidgetConfig};
+use crate::config::AppItem;
 use crate::registry::{Ctx, WidgetHandler};
 use crate::win::{self, contains, Painter};
 use crate::widgets::apps::{add_app, first_letter, paint_grid, remove_menu};
@@ -27,7 +27,6 @@ const EN_KILLFOCUS: usize = 0x200;
 const EM_SETSEL: u32 = 0x00B1;
 
 const HDR: i32 = 36;
-const ROW: i32 = 38;
 const COLLAPSED_TILE: i32 = 56;
 
 pub struct Folder {
@@ -59,13 +58,11 @@ impl Folder {
         self.finish_rename(ctx);
         self.expanded = false;
         self.scroll = 0;
-        ctx.request_layout();
         win::invalidate(ctx.hwnd);
     }
 
     fn expand(&mut self, ctx: &mut Ctx) {
         self.expanded = true;
-        ctx.request_layout();
         win::invalidate(ctx.hwnd);
     }
 
@@ -105,7 +102,6 @@ impl Folder {
         }
         if !self.expanded {
             self.expanded = true;
-            ctx.request_layout();
         }
         let dpi = ctx.dpi;
         let rc_host = Self::rename_host_rect(ctx);
@@ -231,9 +227,11 @@ impl WidgetHandler for Folder {
         p.fill(rc, bg);
 
         if !self.expanded {
-            // ---- свёрнутый вид: плитка + имя + счётчик ----
+            // ---- свёрнутый вид: плитка + имя + счётчик (по центру карточки) ----
             let sz = p.sc(COLLAPSED_TILE);
-            let tile = win::rect(rc.left + (w - sz) / 2, rc.top + p.sc(20), sz, sz);
+            let content_h = sz + p.sc(4) + p.sc(14) + p.sc(4) + p.sc(13);
+            let y0 = rc.top + ((h - content_h) / 2).max(p.sc(8));
+            let tile = win::rect(rc.left + (w - sz) / 2, y0, sz, sz);
             let color = win::tile_color(&name);
             p.fill_rounded(&tile, color, 14);
             p.text(
@@ -260,7 +258,7 @@ impl WidgetHandler for Folder {
             );
             let count_rc = win::rect(
                 rc.left + p.sc(3),
-                rc.top + h - p.sc(18),
+                name_rc.bottom + p.sc(4),
                 w - p.sc(6),
                 p.sc(13),
             );
@@ -339,7 +337,6 @@ impl WidgetHandler for Folder {
         }
         let handled = remove_menu(ctx, &self.cells, x, y);
         if handled {
-            ctx.request_layout();
             win::invalidate(ctx.hwnd);
         }
         handled
@@ -365,16 +362,6 @@ impl WidgetHandler for Folder {
         self.layout_rename(ctx);
     }
 
-    fn desired_height(&self, cfg: &WidgetConfig) -> Option<i32> {
-        if !self.expanded {
-            return Some(120);
-        }
-        let items: Vec<AppItem> = cfg.opt_items("items");
-        let rows = ((items.len() + 1) / 2) as i32;
-        // 36 (шапка) + строки + 16 (нижний отступ), но не меньше свёрнутой.
-        Some((HDR + rows * ROW + 16).max(120))
-    }
-
     fn menu_items(&mut self, _ctx: &mut Ctx) -> Vec<(usize, String, bool)> {
         vec![
             (MENU_ADD, "Добавить приложение…".into(), false),
@@ -386,9 +373,6 @@ impl WidgetHandler for Folder {
         match id {
             MENU_ADD => {
                 add_app(ctx);
-                if self.expanded {
-                    ctx.request_layout();
-                }
             }
             MENU_RENAME => self.start_rename(ctx),
             _ => {}
