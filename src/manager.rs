@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::registry;
-use crate::win::{self, contains, lp_xy, rect, Painter};
+use crate::win::{self, contains, lp_xy, lp_xy_signed, rect, Painter};
 
 /// Фон диспетчера (тёмный, сплошной).
 pub const MANAGER_BG: u32 = 0x1C1C1E;
@@ -119,7 +119,7 @@ pub unsafe extern "system" fn manager_proc(
                 LRESULT(0)
             }
             WM_CONTEXTMENU => {
-                let (sx, sy) = lp_xy(lp);
+                let (sx, sy) = lp_xy_signed(lp);
                 let mut pt = POINT { x: sx, y: sy };
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let target = crate::with_app(|app| {
@@ -301,7 +301,16 @@ fn paint_manager(app: &mut crate::App, p: &Painter, rc: &RECT) {
         );
     }
     for (wi, inst) in widgets.iter().enumerate() {
-        let i = inst.borrow();
+        let i = match inst.try_borrow() {
+            Ok(i) => i,
+            Err(_) => {
+                // Виджет занят модальным меню/диалогом — пропускаем строку,
+                // как панель пропускает занятую карточку при отрисовке.
+                y += p.sc(ROW);
+                idx += 2;
+                continue;
+            }
+        };
         let row = rect(0, y, w, p.sc(ROW));
         let boxrc = rect(
             w - p.sc(40),

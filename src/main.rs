@@ -164,6 +164,8 @@ pub struct App {
     pub widgets: Vec<Rc<RefCell<WidgetInstance>>>,
     pub next_id: u64,
     pub next_ctrl_base: usize,
+    /// Запись конфига отложена: один из виджетов занят модальным меню/диалогом.
+    pub save_pending: bool,
 }
 
 thread_local! {
@@ -183,10 +185,31 @@ pub fn save_app() {
     with_app(|app| app.save());
 }
 
+/// Дописать отложенный конфиг, когда занятый виджет освободился.
+pub fn flush_pending_save() {
+    let pending = with_app(|app| app.save_pending);
+    if pending {
+        save_app();
+    }
+}
+
 impl App {
     pub fn save(&mut self) {
+        // Занятый виджет (модальное меню/диалог) нельзя биндить без риска паники
+        // RefCell; откладываем запись до возврата из его обработчика.
+        let mut widgets = Vec::with_capacity(self.widgets.len());
+        for w in &self.widgets {
+            match w.try_borrow() {
+                Ok(i) => widgets.push(i.cfg.clone()),
+                Err(_) => {
+                    self.save_pending = true;
+                    return;
+                }
+            }
+        }
+        self.save_pending = false;
         let cfg = config::AppConfig {
-            widgets: self.widgets.iter().map(|w| w.borrow().cfg.clone()).collect(),
+            widgets,
             next_id: self.next_id,
             panel: self.panel_cfg.clone(),
         };
@@ -542,6 +565,7 @@ pub fn panel_dispatch<R>(
     if need_layout {
         relayout();
     }
+    flush_pending_save();
     Some(result)
 }
 
@@ -916,6 +940,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 for id in ids {
                     panel_dispatch(id, |ctx, h| h.on_timer(ctx));
                 }
+                flush_pending_save();
                 win::invalidate(hwnd);
                 LRESULT(0)
             }
@@ -1432,6 +1457,7 @@ fn main() {
         widgets: Vec::new(),
         next_id: saved.next_id.max(1),
         next_ctrl_base: CTRL_BASE0,
+        save_pending: false,
     };
     APP.with(|a| a.borrow_mut().replace(Rc::new(RefCell::new(app))));
 

@@ -39,7 +39,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetDlgCtrlID,
-    GetParent, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetForegroundWindow, GetParent, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
     KillTimer, PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HMENU, MB_ICONERROR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MENU_ITEM_FLAGS,
@@ -931,7 +931,14 @@ pub fn append_sep(menu: HMENU) {
 /// Показать контекстное меню в экранных координатах и вернуть выбранный id (0 — отмена).
 pub fn track_menu(hwnd: HWND, menu: HMENU, x: i32, y: i32) -> i32 {
     unsafe {
+        // Запоминаем активное окно, чтобы вернуть ему фокус после закрытия меню:
+        // панель живёт на слое рабочего стола и не должна оставлять фокус себе.
+        let prev = GetForegroundWindow();
         let _ = SetForegroundWindow(hwnd);
-        TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, hwnd, None).0
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, hwnd, None).0;
+        if !prev.0.is_null() && prev != hwnd && GetForegroundWindow() == hwnd {
+            let _ = SetForegroundWindow(prev);
+        }
+        cmd
     }
 }

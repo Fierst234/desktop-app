@@ -162,6 +162,9 @@ impl Folder {
             .unwrap_or_default()
         };
 
+        // Enter в поле ввода применяет переименование (как кнопка ОК).
+        win::subclass_enter(self.edit, ok_id);
+
         let font = win::make_font(dpi, 10, false, false);
         unsafe {
             let _ = SendMessageW(self.edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
@@ -183,6 +186,7 @@ impl Folder {
                 ctx.cfg.set_str("name", &text);
                 ctx.save();
             }
+            win::unsubclass_enter(self.edit);
         }
         let host = self.host;
         let edit = self.edit;

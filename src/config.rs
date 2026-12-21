@@ -28,9 +28,13 @@ pub struct WidgetConfig {
     pub id: u64,
     /// Тип виджета — идентификатор из `registry::registry()`.
     pub kind: String,
+    #[serde(default)]
     pub x: i32,
+    #[serde(default)]
     pub y: i32,
+    #[serde(default)]
     pub w: i32,
+    #[serde(default)]
     pub h: i32,
     /// Цвет фона, 0xRRGGBB.
     #[serde(default = "def_color")]
