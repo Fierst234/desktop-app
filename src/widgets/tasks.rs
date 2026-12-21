@@ -11,16 +11,16 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, SendMessageW, BS_OWNERDRAW, ES_AUTOHSCROLL, WM_SETFONT, WS_CHILD, WS_VISIBLE,
-    WINDOW_EX_STYLE, WINDOW_STYLE,
+    CreateWindowExW, SendMessageW, BS_OWNERDRAW, ES_AUTOHSCROLL, HMENU, WM_SETFONT, WS_CHILD,
+    WS_VISIBLE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
 use crate::config::TaskItem;
 use crate::registry::{Ctx, WidgetHandler};
 use crate::win::{self, Painter, contains};
 
-const ID_EDIT: usize = 1001;
-const ID_ADD: usize = 1002;
+const ID_EDIT: usize = 1;
+const ID_ADD: usize = 2;
 const MENU_CLEAR: usize = 100;
 
 const EM_SETCUEBANNER: u32 = 0x1501;
@@ -47,17 +47,34 @@ impl Tasks {
             max_scroll: 0,
         })
     }
+
+    /// Прямоугольники поля ввода и кнопки в координатах панели.
+    fn control_rects(ctx: &Ctx) -> (RECT, RECT) {
+        let dpi = ctx.dpi;
+        let c = &ctx.card;
+        let w = c.right - c.left;
+        let eh = win::sc(26, dpi);
+        let y = c.bottom - win::sc(10, dpi) - eh;
+        let bw = win::sc(32, dpi);
+        let edit = win::rect(
+            c.left + win::sc(10, dpi),
+            y,
+            (w - win::sc(22, dpi) - bw).max(win::sc(20, dpi)),
+            eh,
+        );
+        let btn = win::rect(c.right - win::sc(10, dpi) - bw, y, bw, eh);
+        (edit, btn)
+    }
 }
 
 impl WidgetHandler for Tasks {
     fn on_create(&mut self, ctx: &mut Ctx) {
         let hinst = win::hinst();
         let dpi = ctx.dpi;
-        let w = ctx.cfg.w;
-        let h = ctx.cfg.h;
-        let eh = win::sc(26, dpi);
-        let y = h - win::sc(10, dpi) - eh;
-        let bw = win::sc(32, dpi);
+        let parent = ctx.hwnd;
+        let (edit_rc, btn_rc) = Self::control_rects(ctx);
+        let edit_id = ctx.ctrl_id(ID_EDIT);
+        let add_id = ctx.ctrl_id(ID_ADD);
 
         let class_edit = win::to_wide("EDIT");
         let title = win::to_wide("");
@@ -67,14 +84,12 @@ impl WidgetHandler for Tasks {
                 PCWSTR(class_edit.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                win::sc(10, dpi),
-                y,
-                w - win::sc(22, dpi) - bw,
-                eh,
-                ctx.hwnd,
-                windows::Win32::UI::WindowsAndMessaging::HMENU(
-                    ID_EDIT as usize as *mut core::ffi::c_void,
-                ),
+                edit_rc.left,
+                edit_rc.top,
+                edit_rc.right - edit_rc.left,
+                edit_rc.bottom - edit_rc.top,
+                parent,
+                HMENU(edit_id as usize as *mut core::ffi::c_void),
                 hinst,
                 None,
             )
@@ -88,14 +103,12 @@ impl WidgetHandler for Tasks {
                 PCWSTR(class_btn.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
-                w - win::sc(10, dpi) - bw,
-                y,
-                bw,
-                eh,
-                ctx.hwnd,
-                windows::Win32::UI::WindowsAndMessaging::HMENU(
-                    ID_ADD as usize as *mut core::ffi::c_void,
-                ),
+                btn_rc.left,
+                btn_rc.top,
+                btn_rc.right - btn_rc.left,
+                btn_rc.bottom - btn_rc.top,
+                parent,
+                HMENU(add_id as usize as *mut core::ffi::c_void),
                 hinst,
                 None,
             )
@@ -105,8 +118,18 @@ impl WidgetHandler for Tasks {
         // Шрифт и подсказка в поле ввода.
         let font = win::make_font(dpi, 10, false, false);
         unsafe {
-            let _ = SendMessageW(self.edit, WM_SETFONT, windows::Win32::Foundation::WPARAM(font.0 as usize), windows::Win32::Foundation::LPARAM(1));
-            let _ = SendMessageW(self.btn, WM_SETFONT, windows::Win32::Foundation::WPARAM(font.0 as usize), windows::Win32::Foundation::LPARAM(1));
+            let _ = SendMessageW(
+                self.edit,
+                WM_SETFONT,
+                windows::Win32::Foundation::WPARAM(font.0 as usize),
+                windows::Win32::Foundation::LPARAM(1),
+            );
+            let _ = SendMessageW(
+                self.btn,
+                WM_SETFONT,
+                windows::Win32::Foundation::WPARAM(font.0 as usize),
+                windows::Win32::Foundation::LPARAM(1),
+            );
             let cue = win::to_wide("Новая задача…");
             let _ = SendMessageW(
                 self.edit,
@@ -118,6 +141,12 @@ impl WidgetHandler for Tasks {
         win::delete_font(font);
     }
 
+    fn on_layout(&mut self, ctx: &mut Ctx) {
+        let (edit_rc, btn_rc) = Self::control_rects(ctx);
+        win::move_window(self.edit, &edit_rc);
+        win::move_window(self.btn, &btn_rc);
+    }
+
     fn on_destroy(&mut self, _ctx: &mut Ctx) {
         unsafe {
             if !self.btn.0.is_null() {
@@ -127,6 +156,8 @@ impl WidgetHandler for Tasks {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.edit);
             }
         }
+        self.edit = HWND(std::ptr::null_mut());
+        self.btn = HWND(std::ptr::null_mut());
     }
 
     fn on_paint(&mut self, ctx: &mut Ctx, p: &Painter, rc: &RECT) {
@@ -135,14 +166,16 @@ impl WidgetHandler for Tasks {
         let dim = win::dim_of(bg);
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
+        let left = rc.left;
+        let top_rc = rc.top;
 
         let items: Vec<TaskItem> = ctx.cfg.opt_items("items");
 
         p.fill(rc, bg);
 
-        // заголовок + счётчик
+        // заголовок + счётчик (с отступом справа под «×» панели)
         p.text(
-            &win::rect(p.sc(12), p.sc(10), w - p.sc(60), p.sc(20)),
+            &win::rect(left + p.sc(12), top_rc + p.sc(10), w - p.sc(104), p.sc(20)),
             "Задачи",
             12,
             true,
@@ -152,7 +185,7 @@ impl WidgetHandler for Tasks {
         let done = items.iter().filter(|t| t.done).count();
         let counter = format!("{}/{}", done, items.len());
         p.text(
-            &win::rect(w - p.sc(70), p.sc(10), p.sc(60), p.sc(20)),
+            &win::rect(left + w - p.sc(96), top_rc + p.sc(10), p.sc(56), p.sc(20)),
             &counter,
             10,
             false,
@@ -160,15 +193,16 @@ impl WidgetHandler for Tasks {
             DT_RIGHT | DT_SINGLELINE,
         );
 
-        // фон поля ввода
-        let input_y = h - p.sc(INPUT_H) - p.sc(8);
-        p.fill(
-            &win::rect(0, input_y, w, p.sc(INPUT_H) + p.sc(8)),
+        // скруглённая плашка под поле ввода и кнопку
+        let input_y = top_rc + h - p.sc(INPUT_H) - p.sc(8);
+        p.fill_rounded(
+            &win::rect(left + p.sc(6), input_y, w - p.sc(12), p.sc(38)),
             win::input_of(bg),
+            9,
         );
 
         // список задач
-        let top = p.sc(HDR);
+        let top = top_rc + p.sc(HDR);
         let bottom = input_y - p.sc(4);
         self.rows.clear();
         let row_h = p.sc(ROW);
@@ -181,14 +215,14 @@ impl WidgetHandler for Tasks {
             if y + row_h < top || y > bottom {
                 continue; // вне видимой области
             }
-            let rc_row = win::rect(rc.left + p.sc(10), y, w - p.sc(20), row_h);
+            let rc_row = win::rect(left + p.sc(10), y, w - p.sc(20), row_h);
             // чекбокс
             let boxsz = p.sc(14);
             let boxy = y + (row_h - boxsz) / 2;
-            let rc_box = win::rect(rc.left + p.sc(12), boxy, boxsz, boxsz);
-            p.fill(&rc_box, win::blend(bg, fg, 0.18));
+            let rc_box = win::rect(left + p.sc(12), boxy, boxsz, boxsz);
+            p.fill_rounded(&rc_box, win::blend(bg, fg, 0.18), 4);
             if t.done {
-                p.fill(&rc_box, win::ACCENT);
+                p.fill_rounded(&rc_box, win::ACCENT, 4);
                 p.text(
                     &rc_box,
                     "✓",
@@ -199,11 +233,24 @@ impl WidgetHandler for Tasks {
                 );
             }
             // текст
-            let rc_text = win::rect(rc.left + p.sc(34), y, w - p.sc(48), row_h);
+            let rc_text = win::rect(left + p.sc(34), y, w - p.sc(48), row_h);
             if t.done {
-                p.text_strike(&rc_text, &t.text, 10, dim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                p.text_strike(
+                    &rc_text,
+                    &t.text,
+                    10,
+                    dim,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
             } else {
-                p.text(&rc_text, &t.text, 10, false, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                p.text(
+                    &rc_text,
+                    &t.text,
+                    10,
+                    false,
+                    fg,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
             }
             self.rows.push((rc_row, i));
         }
@@ -213,7 +260,10 @@ impl WidgetHandler for Tasks {
             let vis = (bottom - top).max(1);
             let thumb_h = ((bottom - top) * (bottom - top) / total).max(row_h / 2);
             let thumb_y = top + self.scroll * (vis - thumb_h) / self.max_scroll.max(1);
-            p.fill(&win::rect(w - p.sc(4), thumb_y, p.sc(2), thumb_h), win::blend(bg, fg, 0.3));
+            p.fill(
+                &win::rect(rc.right - p.sc(4), thumb_y, p.sc(2), thumb_h),
+                win::blend(bg, fg, 0.3),
+            );
         }
     }
 
@@ -296,8 +346,11 @@ impl WidgetHandler for Tasks {
         } else {
             win::blend(bg, fg, 0.22)
         };
-        let p = Painter { hdc: dis.hDC, dpi: ctx.dpi };
-        p.fill(&dis.rcItem, color);
+        let p = Painter {
+            hdc: dis.hDC,
+            dpi: ctx.dpi,
+        };
+        p.fill_rounded(&dis.rcItem, color, 8);
         p.text(
             &dis.rcItem,
             "+",
@@ -308,7 +361,11 @@ impl WidgetHandler for Tasks {
         );
     }
 
-    fn on_ctl_color(&mut self, ctx: &mut Ctx, hdc: HDC) -> Option<windows::Win32::Graphics::Gdi::HBRUSH> {
+    fn on_ctl_color(
+        &mut self,
+        ctx: &mut Ctx,
+        hdc: HDC,
+    ) -> Option<windows::Win32::Graphics::Gdi::HBRUSH> {
         let bg = ctx.cfg.color;
         let input = win::input_of(bg);
         unsafe {

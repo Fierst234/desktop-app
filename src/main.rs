@@ -1,16 +1,21 @@
 //! Desktop App — минималистичные виджеты для рабочего стола Windows.
 //!
 //! Архитектура:
-//! - [`App`] — глобальное состояние: список виджетов, трей, диспетчер;
-//! - каждый виджет — отдельное окно класса `DESKTOPAPP_WIDGET`,
-//!   логика виджета — реализация трейта [`registry::WidgetHandler`];
+//! - [`App`] — глобальное состояние: виджеты, панель, трей, диспетчер;
+//! - все виджеты — карточки внутри единой закреплённой полупрозрачной панели
+//!   класса `DESKTOPAPP_PANEL`; логика виджета — реализация трейта
+//!   [`registry::WidgetHandler`];
 //! - [`registry`] — список типов виджетов (точка расширения);
 //! - [`manager`] — окно «Диспетчер виджетов»;
 //! - [`config`] — сохранение в %APPDATA%\desktop-app\config.json.
 //!
-//! ВАЖНО для агентов: никогда не вызывай `DestroyWindow` внутри borrow `App`
-//! (внутри `with_app`) — WM_DESTROY вызывает `with_app` повторно и это
-//  приведёт к панике RefCell. Сначала собери HWND, отпусти borrow, потом разрушай.
+//! ВАЖНО для агентов: никогда не вызывай `DestroyWindow`/`ShowWindow` внутри
+//! borrow `App` (внутри `with_app`) — синхронно доставленные сообщения снова
+//! вызывают `with_app` и это приведёт к панике RefCell. Сначала собери HWND,
+//! отпусти borrow, потом разрушай. Обработчики виджетов вызываются без
+//! удерживаемого borrow `App` (через `Rc<RefCell<WidgetInstance>>`), причём
+//! панель использует `try_borrow_mut` — занятые модальным меню/диалогом
+//! виджеты пропускаются при перерисовке и таймере.
 
 mod config;
 mod manager;
@@ -25,10 +30,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateBitmap, CreateCompatibleDC,
-    CreateDIBSection, DeleteDC, DIB_RGB_COLORS, HDC, PAINTSTRUCT,
+    CreateDIBSection, DeleteDC, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC,
+    PAINTSTRUCT,
 };
-use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, WM_MOUSELEAVE};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
@@ -36,37 +41,68 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use registry::{Ctx, WidgetHandler, WidgetKind};
 
-const WIDGET_CLASS: &str = "DESKTOPAPP_WIDGET";
+const PANEL_CLASS: &str = "DESKTOPAPP_PANEL";
 const MANAGER_CLASS: &str = "DESKTOPAPP_MANAGER";
 const TRAY_CLASS: &str = "DESKTOPAPP_TRAY";
 const WM_APP_TRAY: u32 = 0x8000; // WM_APP
 const TRAY_ID: u32 = 1;
 
-// Идентификаторы стандартных пунктов меню виджета.
+// Идентификаторы стандартных пунктов меню карточки.
 const MENU_COLOR: i32 = 1;
-const MENU_TOPMOST: i32 = 2;
 const MENU_CLOSE: i32 = 9;
+
+// Диапазон id дочерних контролов одного виджета.
+const CTRL_BASE0: usize = 1000;
+const CTRL_SLOT: usize = 100;
+const CTRL_BASE_MAX: usize = 64000;
+
+// ---- раскладка карточек (логические единицы 96 DPI) ----
+const LAYOUT_MARGIN: i32 = 20;
+const LAYOUT_GAP: i32 = 14;
+const COL_MIN: i32 = 340;
+const COLS_MIN: i32 = 2;
+const COLS_MAX: i32 = 6;
 
 // ---------------------------------------------------------------- App
 
 pub struct WidgetInstance {
-    pub hwnd: HWND,
     pub kind: &'static WidgetKind,
     pub cfg: config::WidgetConfig,
     pub handler: Box<dyn WidgetHandler>,
-    pub dpi: u32,
-    drag: DragState,
-    rmenu_done: bool,
+    /// База id дочерних контролов виджета.
+    pub ctrl_base: usize,
 }
 
-#[derive(Default)]
-struct DragState {
-    active: bool,
-    moved: bool,
-    sx: i32,
-    sy: i32,
-    winx: i32,
-    winy: i32,
+pub struct PanelState {
+    pub dpi: u32,
+    /// Раскладка: (id виджета, прямоугольник карточки в клиентских координатах панели).
+    pub cards: Vec<(u64, RECT)>,
+    pub hover: Option<u64>,
+    pub hover_pos: (i32, i32),
+    pub hover_close: bool,
+    pub scroll: i32,
+    pub max_scroll: i32,
+    /// Акрил/стекло включился (иначе панель заливает фон сплошным цветом).
+    pub acrylic: bool,
+    pub rmenu_done: bool,
+    pub rmenu_target: Option<u64>,
+}
+
+impl Default for PanelState {
+    fn default() -> Self {
+        Self {
+            dpi: 96,
+            cards: Vec::new(),
+            hover: None,
+            hover_pos: (0, 0),
+            hover_close: false,
+            scroll: 0,
+            max_scroll: 0,
+            acrylic: false,
+            rmenu_done: false,
+            rmenu_target: None,
+        }
+    }
 }
 
 pub struct App {
@@ -75,8 +111,12 @@ pub struct App {
     pub icon: HICON,
     pub manager: Option<HWND>,
     pub manager_state: manager::ManagerState,
+    pub panel: Option<HWND>,
+    pub panel_state: PanelState,
+    pub panel_cfg: config::PanelConfig,
     pub widgets: Vec<Rc<RefCell<WidgetInstance>>>,
     pub next_id: u64,
+    pub next_ctrl_base: usize,
 }
 
 thread_local! {
@@ -101,159 +141,143 @@ impl App {
         let cfg = config::AppConfig {
             widgets: self.widgets.iter().map(|w| w.borrow().cfg.clone()).collect(),
             next_id: self.next_id,
+            panel: self.panel_cfg.clone(),
         };
         config::save(&cfg);
     }
 
-    /// Создать окно виджета с уже готовым конфигом.
-    fn spawn_widget(
+    /// Добавить экземпляр виджета в список (без раскладки и on_create).
+    fn push_widget(
         &mut self,
-        mut cfg: config::WidgetConfig,
         kind: &'static WidgetKind,
-    ) -> Option<HWND> {
-        // Не даём виджету уйти за экран.
-        let (sw, sh) = win::screen_size();
-        cfg.x = cfg.x.clamp(0, (sw - 40).max(0));
-        cfg.y = cfg.y.clamp(0, (sh - 40).max(0));
-
-        let inst = Rc::new(RefCell::new(WidgetInstance {
-            hwnd: HWND(std::ptr::null_mut()),
+        cfg: config::WidgetConfig,
+    ) -> u64 {
+        let id = cfg.id;
+        let base = self.next_ctrl_base;
+        self.next_ctrl_base += CTRL_SLOT;
+        if self.next_ctrl_base >= CTRL_BASE_MAX {
+            self.next_ctrl_base = CTRL_BASE0;
+        }
+        self.widgets.push(Rc::new(RefCell::new(WidgetInstance {
             kind,
-            cfg: cfg.clone(),
+            cfg,
             handler: (kind.create)(),
-            dpi: win::system_dpi(),
-            drag: DragState::default(),
-            rmenu_done: false,
-        }));
-        self.widgets.push(Rc::clone(&inst));
-
-        // «Неявная» ссылка Rc, хранящаяся в GWLP_USERDATA окна.
-        let raw = Rc::into_raw(inst);
-        let exstyle = WS_EX_TOOLWINDOW
-            | if cfg.topmost {
-                WS_EX_TOPMOST
-            } else {
-                WINDOW_EX_STYLE(0)
-            };
-        let class = win::to_wide(WIDGET_CLASS);
-        let title = win::to_wide("");
-        let hwnd = unsafe {
-            CreateWindowExW(
-                exstyle,
-                PCWSTR(class.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
-                cfg.x,
-                cfg.y,
-                cfg.w,
-                cfg.h,
-                None,
-                None,
-                self.hinst,
-                Some(raw as *const core::ffi::c_void),
-            )
-            .unwrap_or_default()
-        };
-        if hwnd.0.is_null() {
-            self.widgets.pop();
-            unsafe { Rc::decrement_strong_count(raw); }
-            return None;
+            ctrl_base: base,
+        })));
+        if self.next_id <= id {
+            self.next_id = id + 1;
         }
-        // Актуальный DPI окна (для мониторов с другим масштабированием).
-        let dpi = win::dpi_of(hwnd);
-        if let Some(last) = self.widgets.last() {
-            last.borrow_mut().dpi = dpi;
-        }
-        Some(hwnd)
+        id
     }
 
-    /// Добавить новый виджет с настройками по умолчанию.
-    pub fn add_widget(&mut self, kind: &'static WidgetKind) {
-        let id = self.next_id;
-        self.next_id += 1;
-        let dpi = win::system_dpi();
-        let (w, h) = (win::sc(kind.size.0, dpi), win::sc(kind.size.1, dpi));
-        let (sw, _) = win::screen_size();
-        let n = self.widgets.len() as i32;
-        let cfg = config::WidgetConfig {
-            id,
-            kind: kind.id.to_string(),
-            x: sw - w - win::sc(16, dpi),
-            y: win::sc(16, dpi) + (n % 10) * win::sc(28, dpi),
-            w,
-            h,
-            color: kind.color,
-            topmost: true,
-            options: Default::default(),
-        };
-        if self.spawn_widget(cfg, kind).is_some() {
-            self.save();
-            if let Some(m) = self.manager {
-                win::invalidate(m);
+    /// Карточка виджета в клиентских координатах панели.
+    pub fn card_of(&self, id: u64) -> Option<RECT> {
+        self.panel_state
+            .cards
+            .iter()
+            .find(|(cid, _)| *cid == id)
+            .map(|(_, rc)| *rc)
+    }
+
+    /// Виджет под точкой (клиентские координаты панели).
+    pub fn card_at(&self, x: i32, y: i32) -> Option<u64> {
+        self.panel_state
+            .cards
+            .iter()
+            .find(|(_, rc)| win::contains(rc, x, y))
+            .map(|(id, _)| *id)
+    }
+
+    /// Найти виджет по глобальному id дочернего контрола.
+    pub fn route_ctrl(&self, gid: usize) -> Option<(u64, usize)> {
+        for w in &self.widgets {
+            if let Ok(i) = w.try_borrow() {
+                if gid >= i.ctrl_base && gid < i.ctrl_base + CTRL_SLOT {
+                    return Some((i.cfg.id, gid - i.ctrl_base));
+                }
             }
         }
+        None
     }
 
-    pub fn on_widget_destroyed(&mut self, hwnd: HWND) {
-        self.widgets.retain(|w| w.borrow().hwnd != hwnd);
-        self.save();
-        if let Some(m) = self.manager {
-            win::invalidate(m);
+    /// Пересчитать раскладку карточек (без вызова on_layout).
+    fn compute_layout(&mut self) {
+        let Some(panel) = self.panel else {
+            return;
+        };
+        let dpi = win::dpi_of(panel).max(96);
+        self.panel_state.dpi = dpi;
+        let client = win::client_rect(panel);
+        let w = (client.right - client.left).max(1);
+        let h = (client.bottom - client.top).max(1);
+
+        let margin = win::sc(LAYOUT_MARGIN, dpi);
+        let gap = win::sc(LAYOUT_GAP, dpi);
+        let inner_w = (w - 2 * margin).max(1);
+        // Логическая ширина панели для выбора числа колонок.
+        let w_log = (w as f64) * 96.0 / dpi as f64;
+        let cols = (((w_log - (LAYOUT_MARGIN * 2) as f64)
+            / (COL_MIN + LAYOUT_GAP) as f64)
+            .floor() as i32)
+            .clamp(COLS_MIN, COLS_MAX);
+        let col_w = ((inner_w - (cols - 1) * gap) / cols).max(win::sc(80, dpi));
+
+        // (id, x, высота, y) — координаты без учёта прокрутки.
+        let mut meta: Vec<(u64, i32, i32, i32)> = Vec::with_capacity(self.widgets.len());
+        for wref in &self.widgets {
+            let i = match wref.try_borrow() {
+                Ok(i) => i,
+                Err(_) => continue,
+            };
+            let h_log = i
+                .handler
+                .desired_height(&i.cfg)
+                .unwrap_or(i.kind.size.1)
+                .max(40);
+            let h_px = win::sc(h_log, dpi);
+            meta.push((i.cfg.id, 0, h_px, 0));
         }
-    }
 
-    pub fn widget_hwnd(&mut self, id: u64) -> Option<HWND> {
-        self.widgets
-            .iter()
-            .find(|w| w.borrow().cfg.id == id)
-            .map(|w| w.borrow().hwnd)
-    }
+        // Раскладка по рядам: карточки слева направо с переносом.
+        let cols = cols as usize;
+        let mut row_y = margin;
+        let mut idx = 0usize;
+        while idx < meta.len() {
+            let end = (idx + cols).min(meta.len());
+            let row_h = meta[idx..end].iter().map(|m| m.2).max().unwrap_or(0);
+            for (j, m) in meta[idx..end].iter_mut().enumerate() {
+                m.1 = margin + j as i32 * (col_w + gap);
+                m.3 = row_y;
+            }
+            row_y += row_h + gap;
+            idx = end;
+        }
+        let content_h = if meta.is_empty() {
+            margin * 2
+        } else {
+            row_y - gap + margin
+        };
+        self.panel_state.max_scroll = (content_h - h).max(0);
+        let scroll = self
+            .panel_state
+            .scroll
+            .clamp(0, self.panel_state.max_scroll);
+        self.panel_state.scroll = scroll;
 
-    /// (цвет, поверх всех, окно) для меню диспетчера.
-    pub fn widget_info(&mut self, id: u64) -> Option<(u32, bool, HWND)> {
-        self.widgets
-            .iter()
-            .find(|w| w.borrow().cfg.id == id)
-            .map(|w| {
-                let i = w.borrow();
-                (i.cfg.color, i.cfg.topmost, i.hwnd)
-            })
+        let mut cards = Vec::with_capacity(meta.len());
+        for (id, x, ch, y) in meta {
+            cards.push((id, win::rect(x, y - scroll, col_w, ch)));
+        }
+        self.panel_state.cards = cards;
     }
 
     pub fn set_widget_color(&mut self, id: u64, rgb: u32) {
         for w in &self.widgets {
-            let mut i = w.borrow_mut();
-            if i.cfg.id == id {
-                i.cfg.color = rgb;
-                let hwnd = i.hwnd;
-                drop(i);
-                win::invalidate(hwnd);
-                break;
-            }
-        }
-        self.save();
-    }
-
-    pub fn toggle_widget_topmost(&mut self, id: u64) {
-        for w in &self.widgets {
-            let mut i = w.borrow_mut();
-            if i.cfg.id == id {
-                i.cfg.topmost = !i.cfg.topmost;
-                let top = i.cfg.topmost;
-                let hwnd = i.hwnd;
-                drop(i);
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        if top { HWND_TOPMOST } else { HWND_NOTOPMOST },
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
+            if let Ok(mut i) = w.try_borrow_mut() {
+                if i.cfg.id == id {
+                    i.cfg.color = rgb;
+                    break;
                 }
-                break;
             }
         }
         self.save();
@@ -306,181 +330,452 @@ impl App {
     }
 }
 
-// ------------------------------------------------------- хост виджетов
+// --------------------------------------------------- панель и виджеты
 
-/// Rc-ссылка на состояние окна (GWLP_USERDATA).
-unsafe fn instance_of(hwnd: HWND) -> Option<Rc<RefCell<WidgetInstance>>> {
-    let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WidgetInstance>;
-    if p.is_null() {
-        return None;
+/// Пересчитать раскладку и разослать `on_layout` всем виджетам.
+pub fn relayout() {
+    with_app(|app| app.compute_layout());
+    let ids: Vec<u64> = with_app(|app| {
+        app.widgets
+            .iter()
+            .filter_map(|w| w.try_borrow().ok().map(|i| i.cfg.id))
+            .collect()
+    });
+    for id in ids {
+        panel_dispatch(id, |ctx, h| h.on_layout(ctx));
     }
-    Rc::increment_strong_count(p);
-    Some(Rc::from_raw(p))
+    if let Some(p) = with_app(|app| app.panel) {
+        win::invalidate(p);
+    }
 }
 
-/// Диспетчеризация сообщения в обработчик виджета с контекстом.
-/// При `ctx.save()` конфиг сохраняется после обработки сообщения.
-pub fn widget_dispatch<R>(
-    hwnd: HWND,
+/// Диспетчеризация в обработчик виджета без удержания borrow `App`.
+/// При `ctx.save()` конфиг сохраняется, при `ctx.request_layout()` — пересчёт.
+pub fn panel_dispatch<R>(
+    id: u64,
     f: impl FnOnce(&mut Ctx, &mut dyn WidgetHandler) -> R,
 ) -> Option<R> {
-    let inst = match unsafe { instance_of(hwnd) } {
-        Some(i) => i,
-        None => return None,
-    };
-    let (result, dirty) = {
-        let mut i = inst.borrow_mut();
+    let inst = with_app(|app| {
+        app.widgets
+            .iter()
+            .find(|w| w.try_borrow().map(|i| i.cfg.id == id).unwrap_or(false))
+            .cloned()
+    })?;
+    let (card, dpi, panel) = with_app(|app| {
+        (
+            app.card_of(id).unwrap_or_default(),
+            app.panel_state.dpi.max(96),
+            app.panel.unwrap_or_default(),
+        )
+    });
+    let (result, dirty, need_layout) = {
+        let mut w = inst.try_borrow_mut().ok()?;
         let WidgetInstance {
-            cfg, handler, dpi, ..
-        } = &mut *i;
-        let mut ctx = Ctx {
-            hwnd,
-            dpi: *dpi,
             cfg,
+            handler,
+            ctrl_base,
+            ..
+        } = &mut *w;
+        let mut ctx = Ctx {
+            hwnd: panel,
+            dpi,
+            cfg,
+            card,
+            ctrl_base: *ctrl_base,
             dirty: Cell::new(false),
+            relayout: Cell::new(false),
         };
         let r = f(&mut ctx, &mut **handler);
-        (r, ctx.is_dirty())
+        (r, ctx.is_dirty(), ctx.layout_requested())
     };
     if dirty {
         save_app();
     }
+    if need_layout {
+        relayout();
+    }
     Some(result)
 }
 
-unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+/// Добавить новый виджет с настройками по умолчанию и показать панель.
+pub fn add_widget(kind: &'static WidgetKind) {
+    let id = with_app(|app| {
+        let id = app.next_id;
+        app.next_id += 1;
+        let cfg = config::WidgetConfig {
+            id,
+            kind: kind.id.to_string(),
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            color: kind.color,
+            topmost: true,
+            options: Default::default(),
+        };
+        app.push_widget(kind, cfg)
+    });
+    relayout();
+    panel_dispatch(id, |ctx, h| h.on_create(ctx));
+    panel_dispatch(id, |ctx, h| h.on_layout(ctx));
+    save_app();
+    show_panel();
+    if let Some(p) = with_app(|app| app.panel) {
+        win::invalidate(p);
+    }
+    if let Some(m) = with_app(|app| app.manager) {
+        win::invalidate(m);
+    }
+}
+
+/// Убрать виджет с панели: `on_destroy` (дочерние контролы) + раскладка.
+pub fn remove_widget(id: u64) {
+    let (inst, card, dpi, panel) = with_app(|app| {
+        let pos = app.widgets.iter().position(|w| {
+            w.try_borrow()
+                .map(|i| i.cfg.id == id)
+                .unwrap_or(false)
+        });
+        let card = app.card_of(id).unwrap_or_default();
+        let dpi = app.panel_state.dpi.max(96);
+        let panel = app.panel;
+        let inst = pos.map(|p| app.widgets.remove(p));
+        (inst, card, dpi, panel)
+    });
+    let Some(inst) = inst else {
+        return;
+    };
+    {
+        let mut w = match inst.try_borrow_mut() {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        let WidgetInstance {
+            cfg,
+            handler,
+            ctrl_base,
+            ..
+        } = &mut *w;
+        let mut ctx = Ctx {
+            hwnd: panel.unwrap_or_default(),
+            dpi,
+            cfg,
+            card,
+            ctrl_base: *ctrl_base,
+            dirty: Cell::new(false),
+            relayout: Cell::new(false),
+        };
+        handler.on_destroy(&mut ctx);
+    }
+    drop(inst);
+    relayout();
+    save_app();
+    if let Some(p) = panel {
+        win::invalidate(p);
+    }
+    if let Some(m) = with_app(|app| app.manager) {
+        win::invalidate(m);
+    }
+}
+
+/// Скрыть/показать панель (ShowWindow — вне borrow App).
+pub fn set_panel_visible(show: bool) {
+    let (panel, hidden) = with_app(|app| (app.panel, app.panel_cfg.hidden));
+    if let Some(p) = panel {
+        if hidden != !show {
+            win::show_window(p, show);
+            with_app(|app| {
+                app.panel_cfg.hidden = !show;
+                app.save();
+            });
+            if show {
+                win::invalidate(p);
+            }
+        }
+    }
+}
+
+pub fn toggle_panel() {
+    let hidden = with_app(|app| app.panel_cfg.hidden);
+    set_panel_visible(hidden);
+}
+
+fn show_panel() {
+    let hidden = with_app(|app| app.panel_cfg.hidden);
+    if hidden {
+        set_panel_visible(true);
+    }
+}
+
+/// Размер и позиция панели: margin% от краёв экрана (15% → 15%…70%).
+fn panel_rect(margin_percent: u32) -> RECT {
+    let (sw, sh) = win::screen_size();
+    let mp = margin_percent.min(45) as i32;
+    let x = sw * mp / 100;
+    let y = sh * mp / 100;
+    let w = (sw - 2 * x).max(200);
+    let h = (sh - 2 * y).max(200);
+    win::rect(x, y, w, h)
+}
+
+/// Зона «×» в правом верхнем углу карточки (22×22 лог. ед.).
+fn close_rect(card: &RECT, dpi: u32) -> RECT {
+    let size = win::sc(22, dpi);
+    RECT {
+        left: card.right - size,
+        top: card.top,
+        right: card.right,
+        bottom: card.top + size,
+    }
+}
+
+fn contains_close(card: &RECT, x: i32, y: i32, dpi: u32) -> bool {
+    win::contains(&close_rect(card, dpi), x, y)
+}
+
+// ------------------------------------------------------- отрисовка панели
+
+unsafe fn paint_panel(hwnd: HWND, hdc: HDC) {
+    let (client, dpi, acrylic, cards, widgets, hover, hover_close) = with_app(|app| {
+        let client = win::client_rect(hwnd);
+        let dpi = app.panel_state.dpi.max(96);
+        let cards = app.panel_state.cards.clone();
+        let widgets: Vec<(u64, Rc<RefCell<WidgetInstance>>, u32)> = app
+            .widgets
+            .iter()
+            .filter_map(|w| {
+                w.try_borrow()
+                    .ok()
+                    .map(|i| (i.cfg.id, Rc::clone(w), i.cfg.color))
+            })
+            .collect();
+        (
+            client,
+            dpi,
+            app.panel_state.acrylic,
+            cards,
+            widgets,
+            app.panel_state.hover,
+            app.panel_state.hover_close,
+        )
+    });
+
+    // Фолбэк: если акрил недоступен — сплошной фон панели.
+    if !acrylic {
+        win::fill(hdc, &client, win::PANEL_BG);
+    }
+
+    let radius = win::sc(win::CARD_RADIUS, dpi);
+    for (id, card) in &cards {
+        if card.bottom <= client.top || card.top >= client.bottom {
+            continue;
+        }
+        let (inst, color) = match widgets.iter().find(|(wid, _, _)| wid == id) {
+            Some((_, inst, color)) => (inst, *color),
+            None => continue,
+        };
+        let painted = if let Ok(mut i) = inst.try_borrow_mut() {
+            let WidgetInstance {
+                cfg,
+                handler,
+                ctrl_base,
+                ..
+            } = &mut *i;
+            let mut ctx = Ctx {
+                hwnd,
+                dpi,
+                cfg,
+                card: *card,
+                ctrl_base: *ctrl_base,
+                dirty: Cell::new(false),
+                relayout: Cell::new(false),
+            };
+            let p = win::Painter { hdc, dpi };
+            // Скругление карточки: фон, залитый виджетом, обрезается по радиусу.
+            win::clip_round(hdc, card, radius);
+            handler.on_paint(&mut ctx, &p, card);
+            win::clip_reset(hdc);
+            true
+        } else {
+            false
+        };
+        if !painted {
+            win::fill_rounded(hdc, card, color, radius);
+        }
+    }
+
+    // Кнопка «×» на карточке под курсором.
+    if let Some(hid) = hover {
+        if let Some((_, card)) = cards.iter().find(|(id, _)| *id == hid) {
+            let bg = widgets
+                .iter()
+                .find(|(id, _, _)| *id == hid)
+                .map(|(_, _, c)| *c)
+                .unwrap_or(win::CARD_BG);
+            let close = close_rect(card, dpi);
+            let p = win::Painter { hdc, dpi };
+            let diam = win::sc(18, dpi);
+            let cx = (close.left + close.right) / 2;
+            let cy = (close.top + close.bottom) / 2;
+            let circle = win::rect(cx - diam / 2, cy - diam / 2, diam, diam);
+            if hover_close {
+                p.fill_rounded(&circle, win::DANGER, 9);
+                p.text(
+                    &circle,
+                    "×",
+                    11,
+                    true,
+                    0xFFFFFF,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            } else {
+                let fg = win::text_of(bg);
+                p.fill_rounded(&circle, win::blend(bg, fg, 0.14), 9);
+                p.text(
+                    &circle,
+                    "×",
+                    11,
+                    true,
+                    win::dim_of(bg),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+        }
+    }
+
+    // Индикатор прокрутки панели, если контент выше окна.
+    let (max_scroll, scroll) = with_app(|app| (app.panel_state.max_scroll, app.panel_state.scroll));
+    if max_scroll > 0 {
+        let h = (client.bottom - client.top).max(1);
+        let content = h + max_scroll;
+        let thumb_h = (h * h / content).max(win::sc(24, dpi)).min(h);
+        let track_top = win::sc(8, dpi);
+        let track_h = (h - win::sc(16, dpi)).max(1);
+        let thumb_y = track_top + scroll * (track_h - thumb_h).max(0) / max_scroll.max(1);
+        let thumb = win::rect(
+            client.right - win::sc(6, dpi),
+            thumb_y,
+            win::sc(3, dpi),
+            thumb_h,
+        );
+        win::fill_rounded(
+            hdc,
+            &thumb,
+            win::blend(win::PANEL_BG, win::LIGHT_TEXT, 0.35),
+            win::sc(2, dpi),
+        );
+    }
+}
+
+// ------------------------------------------------------- окно панели
+
+unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_NCCREATE => {
-                let cs = &*(lp.0 as *const CREATESTRUCTW);
-                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-                LRESULT(1)
-            }
-            WM_CREATE => {
-                if let Some(inst) = instance_of(hwnd) {
-                    let mut i = inst.borrow_mut();
-                    i.hwnd = hwnd;
-                    let WidgetInstance {
-                        cfg, handler, dpi, ..
-                    } = &mut *i;
-                    let mut ctx = Ctx {
-                        hwnd,
-                        dpi: *dpi,
-                        cfg,
-                        dirty: Cell::new(false),
-                    };
-                    handler.on_create(&mut ctx);
-                }
-                LRESULT(0)
-            }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                let p = win::Painter {
-                    hdc,
-                    dpi: win::dpi_of(hwnd),
-                };
-                widget_dispatch(hwnd, |ctx, h| h.on_paint(ctx, &p, &rc));
+                paint_panel(hwnd, hdc);
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
-            WM_LBUTTONDOWN => {
-                let (x, y) = win::lp_xy(lp);
-                if let Some(inst) = instance_of(hwnd) {
-                    let mut i = inst.borrow_mut();
-                    i.drag = DragState {
-                        active: true,
-                        moved: false,
-                        sx: x,
-                        sy: y,
-                        winx: i.cfg.x,
-                        winy: i.cfg.y,
-                    };
+            WM_SIZE => {
+                relayout();
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                // Экран/DPI изменился — пересчитать геометрию панели и раскладку.
+                let mp = with_app(|app| app.panel_cfg.margin_percent);
+                let rc = panel_rect(mp);
+                win::move_window(hwnd, &rc);
+                relayout();
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                // Один таймер панели: рассылаем on_timer всем виджетам.
+                let ids: Vec<u64> = with_app(|app| {
+                    app.widgets
+                        .iter()
+                        .filter_map(|w| w.try_borrow().ok().map(|i| i.cfg.id))
+                        .collect()
+                });
+                for id in ids {
+                    panel_dispatch(id, |ctx, h| h.on_timer(ctx));
                 }
-                let _ = SetCapture(hwnd);
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                win::invalidate(hwnd);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let (x, y) = win::lp_xy(lp);
-                let mut dragging = false;
-                if let Some(inst) = instance_of(hwnd) {
-                    let mut i = inst.borrow_mut();
-                    if i.drag.active {
-                        dragging = true;
-                        let dx = x - i.drag.sx;
-                        let dy = y - i.drag.sy;
-                        if !i.drag.moved && dx * dx + dy * dy > 16 {
-                            i.drag.moved = true;
-                        }
-                        if i.drag.moved {
-                            let _ = SetWindowPos(
-                                hwnd,
-                                None,
-                                i.drag.winx + dx,
-                                i.drag.winy + dy,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                            );
-                        }
-                    }
+                let changed = with_app(|app| {
+                    let id = app.card_at(x, y);
+                    let dpi = app.panel_state.dpi.max(96);
+                    let close = match id {
+                        Some(i) => app
+                            .card_of(i)
+                            .map(|c| contains_close(&c, x, y, dpi))
+                            .unwrap_or(false),
+                        None => false,
+                    };
+                    let st = &mut app.panel_state;
+                    let ch = st.hover != id || st.hover_close != close;
+                    st.hover = id;
+                    st.hover_pos = (x, y);
+                    st.hover_close = close;
+                    ch
+                });
+                win::track_leave(hwnd);
+                if changed {
+                    win::invalidate(hwnd);
                 }
-                if !dragging {
-                    widget_dispatch(hwnd, |ctx, h| h.on_mousemove(ctx, x, y));
+                if let Some(id) = with_app(|app| app.card_at(x, y)) {
+                    panel_dispatch(id, |ctx, h| h.on_mousemove(ctx, x, y));
                 }
                 LRESULT(0)
             }
-            WM_LBUTTONUP => {
+            WM_MOUSELEAVE => {
+                let changed = with_app(|app| {
+                    let st = &mut app.panel_state;
+                    let ch = st.hover.is_some() || st.hover_close;
+                    st.hover = None;
+                    st.hover_close = false;
+                    ch
+                });
+                if changed {
+                    win::invalidate(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
                 let (x, y) = win::lp_xy(lp);
-                let _ = ReleaseCapture();
-                let mut clicked = false;
-                let mut moved = false;
-                if let Some(inst) = instance_of(hwnd) {
-                    let mut i = inst.borrow_mut();
-                    if i.drag.active {
-                        if i.drag.moved {
-                            let mut wr = RECT::default();
-                            let _ = GetWindowRect(hwnd, &mut wr);
-                            i.cfg.x = wr.left;
-                            i.cfg.y = wr.top;
-                            moved = true;
-                        } else {
-                            clicked = true;
-                        }
-                        i.drag.active = false;
+                if let Some(id) = with_app(|app| app.card_at(x, y)) {
+                    let close = with_app(|app| {
+                        let dpi = app.panel_state.dpi.max(96);
+                        app.card_of(id)
+                            .map(|c| contains_close(&c, x, y, dpi))
+                            .unwrap_or(false)
+                    });
+                    if close {
+                        remove_widget(id);
+                    } else {
+                        panel_dispatch(id, |ctx, h| h.on_click(ctx, x, y));
                     }
                 }
-                if clicked {
-                    widget_dispatch(hwnd, |ctx, h| h.on_click(ctx, x, y));
-                } else if moved {
-                    save_app();
-                }
-                LRESULT(0)
-            }
-            WM_MOUSEWHEEL => {
-                let raw = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
-                widget_dispatch(hwnd, |ctx, h| h.on_wheel(ctx, raw > 0));
                 LRESULT(0)
             }
             WM_RBUTTONDOWN => {
                 let (x, y) = win::lp_xy(lp);
-                let handled = widget_dispatch(hwnd, |ctx, h| h.on_rclick(ctx, x, y))
-                    .unwrap_or(false);
-                if let Some(inst) = instance_of(hwnd) {
-                    inst.borrow_mut().rmenu_done = handled;
-                }
+                let hit = with_app(|app| app.card_at(x, y));
+                let handled = match hit {
+                    Some(id) => panel_dispatch(id, |ctx, h| h.on_rclick(ctx, x, y)).unwrap_or(false),
+                    None => false,
+                };
+                with_app(|app| {
+                    let st = &mut app.panel_state;
+                    st.rmenu_done = handled;
+                    st.rmenu_target = if handled { None } else { hit };
+                });
                 LRESULT(0)
             }
             WM_CONTEXTMENU => {
@@ -488,51 +783,83 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if wp.0 != hwnd.0 as usize {
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
-                let suppressed = match instance_of(hwnd) {
-                    Some(i) => i.borrow().rmenu_done,
-                    None => false,
-                };
-                if let Some(inst) = instance_of(hwnd) {
-                    inst.borrow_mut().rmenu_done = false;
+                let (suppressed, target) = with_app(|app| {
+                    let st = &mut app.panel_state;
+                    let s = st.rmenu_done;
+                    let t = st.rmenu_target;
+                    st.rmenu_done = false;
+                    st.rmenu_target = None;
+                    (s, t)
+                });
+                if suppressed {
+                    return LRESULT(0);
                 }
-                if !suppressed {
-                    let (sx, sy) = win::lp_xy(lp);
-                    show_widget_menu(hwnd, sx, sy);
+                let (mut sx, mut sy) = win::lp_xy_signed(lp);
+                if sx == -1 && sy == -1 {
+                    let (cx, cy) = win::cursor_pos();
+                    sx = cx;
+                    sy = cy;
+                }
+                match target {
+                    Some(id) => show_widget_menu(hwnd, id, sx, sy),
+                    None => show_panel_menu(hwnd, sx, sy),
                 }
                 LRESULT(0)
             }
-            WM_TIMER => {
-                widget_dispatch(hwnd, |ctx, h| h.on_timer(ctx));
+            WM_MOUSEWHEEL => {
+                let raw = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
+                let (sx, sy) = win::lp_xy(lp);
+                let (x, y) = win::screen_to_client(hwnd, sx, sy);
+                if let Some(id) = with_app(|app| app.card_at(x, y)) {
+                    panel_dispatch(id, |ctx, h| h.on_wheel(ctx, raw > 0));
+                } else {
+                    let dpi = with_app(|app| app.panel_state.dpi.max(96));
+                    let step = win::sc(60, dpi);
+                    let changed = with_app(|app| {
+                        let st = &mut app.panel_state;
+                        let old = st.scroll;
+                        let next = st.scroll + if raw > 0 { -step } else { step };
+                        st.scroll = next.clamp(0, st.max_scroll);
+                        st.scroll != old
+                    });
+                    if changed {
+                        relayout();
+                    }
+                }
                 LRESULT(0)
             }
             WM_COMMAND => {
-                let id = (wp.0 & 0xFFFF) as usize;
+                let gid = (wp.0 & 0xFFFF) as usize;
                 let code = ((wp.0 >> 16) & 0xFFFF) as usize;
-                widget_dispatch(hwnd, |ctx, h| h.on_command(ctx, id, code));
+                if let Some((wid, local)) = with_app(|app| app.route_ctrl(gid)) {
+                    panel_dispatch(wid, |ctx, h| h.on_command(ctx, local, code));
+                }
                 LRESULT(0)
             }
             WM_DRAWITEM => {
                 let dis = lp.0 as *mut DRAWITEMSTRUCT;
-                widget_dispatch(hwnd, |ctx, h| h.on_draw_item(ctx, &mut *dis));
-                LRESULT(1)
+                if !dis.is_null() {
+                    let ctl = (*dis).CtlID as usize;
+                    if let Some((wid, _)) = with_app(|app| app.route_ctrl(ctl)) {
+                        panel_dispatch(wid, |ctx, h| h.on_draw_item(ctx, &mut *dis));
+                        return LRESULT(1);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wp.0 as *mut core::ffi::c_void);
-                let br = widget_dispatch(hwnd, |ctx, h| h.on_ctl_color(ctx, hdc));
-                match br {
-                    Some(Some(b)) => LRESULT(b.0 as isize),
-                    _ => DefWindowProcW(hwnd, msg, wp, lp),
+                let ctrl = HWND(lp.0 as *mut core::ffi::c_void);
+                let gid = win::ctrl_id_of(ctrl);
+                if let Some((wid, _)) = with_app(|app| app.route_ctrl(gid)) {
+                    if let Some(Some(b)) = panel_dispatch(wid, |ctx, h| h.on_ctl_color(ctx, hdc)) {
+                        return LRESULT(b.0 as isize);
+                    }
                 }
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_DESTROY => {
-                widget_dispatch(hwnd, |ctx, h| h.on_destroy(ctx));
-                with_app(|app| app.on_widget_destroyed(hwnd));
-                // Освободить «неявную» ссылку Rc из GWLP_USERDATA.
-                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WidgetInstance>;
-                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                if !p.is_null() {
-                    Rc::decrement_strong_count(p);
-                }
+                win::stop_timer(hwnd, 1);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -540,66 +867,80 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
-/// Стандартное меню виджета: цвет, поверх всех, пункты виджета, закрыть.
-unsafe fn show_widget_menu(hwnd: HWND, sx: i32, sy: i32) {
+/// Меню карточки: цвет, пункты виджета, закрыть (без «Поверх всех окон»).
+unsafe fn show_widget_menu(panel: HWND, id: u64, sx: i32, sy: i32) {
     unsafe {
-        let topmost = widget_dispatch(hwnd, |ctx, _| ctx.cfg.topmost).unwrap_or(true);
-        let extras = widget_dispatch(hwnd, |ctx, h| h.menu_items(ctx)).unwrap_or_default();
+        let color = match panel_dispatch(id, |ctx, _| ctx.cfg.color) {
+            Some(c) => c,
+            None => return,
+        };
+        let extras = panel_dispatch(id, |ctx, h| h.menu_items(ctx)).unwrap_or_default();
 
         let menu = CreatePopupMenu().unwrap_or_default();
         win::append_menu(menu, MENU_COLOR as u32, "Цвет фона…", false);
-        win::append_menu(menu, MENU_TOPMOST as u32, "Поверх всех окон", topmost);
         if !extras.is_empty() {
             win::append_sep(menu);
         }
-        for (id, label, checked) in extras {
-            win::append_menu(menu, id as u32, &label, checked);
+        for (mid, label, checked) in extras {
+            win::append_menu(menu, mid as u32, &label, checked);
         }
         win::append_sep(menu);
         win::append_menu(menu, MENU_CLOSE as u32, "Закрыть виджет", false);
 
-        let cmd = win::track_menu(hwnd, menu, sx, sy);
+        let cmd = win::track_menu(panel, menu, sx, sy);
         let _ = DestroyMenu(menu);
 
         match cmd {
             MENU_COLOR => {
-                let cur = widget_dispatch(hwnd, |ctx, _| ctx.cfg.color).unwrap_or(0);
-                if let Some(rgb) = win::pick_color(hwnd, cur) {
-                    widget_dispatch(hwnd, |ctx, _| {
-                        ctx.cfg.color = rgb;
-                        ctx.save();
-                    });
-                    win::invalidate(hwnd);
+                if let Some(rgb) = win::pick_color(panel, color) {
+                    with_app(|app| app.set_widget_color(id, rgb));
+                    if let Some(p) = with_app(|app| app.panel) {
+                        win::invalidate(p);
+                    }
                     if let Some(m) = with_app(|app| app.manager) {
                         win::invalidate(m);
                     }
                 }
             }
-            MENU_TOPMOST => {
-                let top = widget_dispatch(hwnd, |ctx, _| {
-                    ctx.cfg.topmost = !ctx.cfg.topmost;
-                    ctx.save();
-                    ctx.cfg.topmost
-                })
-                .unwrap_or(true);
-                let _ = SetWindowPos(
-                    hwnd,
-                    if top { HWND_TOPMOST } else { HWND_NOTOPMOST },
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                if let Some(m) = with_app(|app| app.manager) {
-                    win::invalidate(m);
+            MENU_CLOSE => remove_widget(id),
+            c if c >= 100 => {
+                panel_dispatch(id, |ctx, h| h.on_menu(ctx, c as usize));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Меню фона панели.
+unsafe fn show_panel_menu(hwnd: HWND, sx: i32, sy: i32) {
+    unsafe {
+        let menu = CreatePopupMenu().unwrap_or_default();
+        win::append_menu(menu, 1, "Диспетчер виджетов", false);
+        win::append_sep(menu);
+        for (i, kind) in registry::registry().iter().enumerate() {
+            win::append_menu(
+                menu,
+                (10 + i) as u32,
+                &format!("Добавить: {}", kind.title),
+                false,
+            );
+        }
+        win::append_sep(menu);
+        win::append_menu(menu, 98, "Скрыть панель", false);
+        win::append_menu(menu, 99, "Выход", false);
+
+        let cmd = win::track_menu(hwnd, menu, sx, sy);
+        let _ = DestroyMenu(menu);
+
+        match cmd {
+            1 => with_app(|app| app.open_manager()),
+            98 => set_panel_visible(false),
+            99 => exit_app(),
+            c if c >= 10 => {
+                let kinds = registry::registry();
+                if let Some(kind) = kinds.get((c - 10) as usize) {
+                    add_widget(kind);
                 }
-            }
-            MENU_CLOSE => {
-                let _ = DestroyWindow(hwnd);
-            }
-            id if id >= 100 => {
-                widget_dispatch(hwnd, |ctx, h| h.on_menu(ctx, id as usize));
             }
             _ => {}
         }
@@ -616,7 +957,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if me == WM_RBUTTONUP || me == WM_CONTEXTMENU {
                     show_tray_menu(hwnd);
                 } else if me == WM_LBUTTONUP || me == WM_LBUTTONDBLCLK {
-                    with_app(|app| app.open_manager());
+                    toggle_panel();
                 }
                 LRESULT(0)
             }
@@ -632,11 +973,27 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 unsafe fn show_tray_menu(hwnd: HWND) {
     unsafe {
+        let hidden = with_app(|app| app.panel_cfg.hidden);
         let menu = CreatePopupMenu().unwrap_or_default();
         win::append_menu(menu, 1, "Диспетчер виджетов", false);
+        win::append_menu(
+            menu,
+            2,
+            if hidden {
+                "Показать панель"
+            } else {
+                "Скрыть панель"
+            },
+            false,
+        );
         win::append_sep(menu);
         for (i, kind) in registry::registry().iter().enumerate() {
-            win::append_menu(menu, (10 + i) as u32, &format!("Добавить: {}", kind.title), false);
+            win::append_menu(
+                menu,
+                (10 + i) as u32,
+                &format!("Добавить: {}", kind.title),
+                false,
+            );
         }
         win::append_sep(menu);
         win::append_menu(menu, 99, "Выход", false);
@@ -647,6 +1004,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
         match cmd {
             1 => with_app(|app| app.open_manager()),
+            2 => toggle_panel(),
             99 => exit_app(),
             _ => {}
         }
@@ -654,7 +1012,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             let kinds = registry::registry();
             let idx = (cmd - 10) as usize;
             if let Some(kind) = kinds.get(idx) {
-                with_app(|app| app.add_widget(kind));
+                add_widget(kind);
             }
         }
     }
@@ -664,7 +1022,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 /// (их WM_DESTROY вызывает with_app повторно).
 pub fn exit_app() {
     let targets: Vec<HWND> = with_app(|app| {
-        let mut v: Vec<HWND> = app.widgets.iter().map(|w| w.borrow().hwnd).collect();
+        let mut v = Vec::new();
+        if let Some(p) = app.panel {
+            v.push(p);
+        }
         if let Some(m) = app.manager {
             v.push(m);
         }
@@ -709,11 +1070,12 @@ fn make_tray_icon() -> HICON {
     unsafe {
         const SZ: i32 = 32;
         let mut px = vec![0u32; (SZ * SZ) as usize];
+        let c = win::TILE_COLORS;
         let tiles: [(i32, i32, u32); 4] = [
-            (4, 4, win::ACCENT),
-            (18, 4, 0x9ECE6A),
-            (4, 18, 0xF7768E),
-            (18, 18, 0xBB9AF7),
+            (4, 4, c[0]),
+            (18, 4, c[1]),
+            (4, 18, c[3]),
+            (18, 18, c[4]),
         ];
         for (tx, ty, color) in tiles {
             for y in 0..SZ {
@@ -741,7 +1103,13 @@ fn make_tray_icon() -> HICON {
             dst.copy_from_slice(&px);
         }
         let mask_bits = [0u8; 128];
-        let hmask = CreateBitmap(SZ, SZ, 1, 1, Some(mask_bits.as_ptr() as *const core::ffi::c_void));
+        let hmask = CreateBitmap(
+            SZ,
+            SZ,
+            1,
+            1,
+            Some(mask_bits.as_ptr() as *const core::ffi::c_void),
+        );
         let mut ii: ICONINFO = std::mem::zeroed();
         ii.fIcon = BOOL(1);
         ii.hbmColor = hbmp;
@@ -759,11 +1127,11 @@ fn register_classes(hinst: HINSTANCE) {
         let mut wc: WNDCLASSEXW = std::mem::zeroed();
         wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
         wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = Some(widget_proc);
+        wc.lpfnWndProc = Some(panel_proc);
         wc.hInstance = hinst;
         wc.hCursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
 
-        let name = win::to_wide(WIDGET_CLASS);
+        let name = win::to_wide(PANEL_CLASS);
         wc.lpszClassName = PCWSTR(name.as_ptr());
         let _ = RegisterClassExW(&wc);
 
@@ -810,7 +1178,7 @@ fn main() {
         notify_icon(tray_hwnd, icon, true);
     }
 
-    // Восстановление виджетов из конфига.
+    // Восстановление конфига.
     let saved = config::load();
     let app = App {
         hinst,
@@ -818,21 +1186,63 @@ fn main() {
         icon,
         manager: None,
         manager_state: manager::ManagerState::default(),
+        panel: None,
+        panel_state: PanelState::default(),
+        panel_cfg: saved.panel.clone(),
         widgets: Vec::new(),
         next_id: saved.next_id.max(1),
+        next_ctrl_base: CTRL_BASE0,
     };
     APP.with(|a| a.borrow_mut().replace(Rc::new(RefCell::new(app))));
 
-    for cfg in saved.widgets {
-        if let Some(kind) = registry::find(&cfg.kind) {
-            with_app(|app| {
-                if app.next_id <= cfg.id {
-                    app.next_id = cfg.id + 1;
-                }
-                app.spawn_widget(cfg, kind);
-            });
+    // Единая закреплённая панель виджетов (15%...70% экрана по умолчанию).
+    let rc = panel_rect(saved.panel.margin_percent);
+    let class = win::to_wide(PANEL_CLASS);
+    let title = win::to_wide("");
+    let panel = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+            rc.left,
+            rc.top,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default()
+    };
+    if !panel.0.is_null() {
+        let acrylic = win::enable_acrylic(panel);
+        with_app(|app| {
+            app.panel = Some(panel);
+            app.panel_state.acrylic = acrylic;
+            app.panel_state.dpi = win::dpi_of(panel).max(96);
+        });
+        win::start_timer(panel, 1, 500);
+        if saved.panel.hidden {
+            win::show_window(panel, false);
         }
     }
+
+    // Восстановление виджетов из конфига.
+    let mut ids: Vec<u64> = Vec::new();
+    for cfg in saved.widgets {
+        if let Some(kind) = registry::find(&cfg.kind) {
+            let id = with_app(|app| app.push_widget(kind, cfg));
+            ids.push(id);
+        }
+    }
+    relayout();
+    for id in &ids {
+        panel_dispatch(*id, |ctx, h| h.on_create(ctx));
+    }
+    relayout();
+    save_app();
 
     // Первый запуск (нет сохранённых виджетов) — показать диспетчер.
     if with_app(|app| app.widgets.is_empty()) {

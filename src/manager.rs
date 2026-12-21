@@ -14,12 +14,12 @@ use crate::registry;
 use crate::win::{self, contains, lp_xy, rect, Painter};
 
 /// Фон диспетчера (тёмный, сплошной).
-pub const MANAGER_BG: u32 = 0x121216;
+pub const MANAGER_BG: u32 = 0x1C1C1E;
 
 const HDR: i32 = 48;
 const ROW: i32 = 36;
 const MARGIN: i32 = 16;
-const DANGER: u32 = 0xF7768E;
+const DANGER: u32 = win::DANGER;
 
 #[derive(Clone)]
 pub enum HitWhat {
@@ -102,17 +102,13 @@ pub unsafe extern "system" fn manager_proc(
                     Some(HitWhat::AddKind(i)) => {
                         let kinds = registry::registry();
                         if let Some(kind) = kinds.get(i) {
-                            crate::with_app(|app| app.add_widget(kind));
+                            crate::add_widget(kind);
                         }
                         win::invalidate(hwnd);
                     }
                     Some(HitWhat::CloseWidget(id)) => {
-                        // DestroyWindow вне borrow App: WM_DESTROY виджета
-                        // сам вызовет with_app.
-                        let target = crate::with_app(|app| app.widget_hwnd(id));
-                        if let Some(t) = target {
-                            let _ = DestroyWindow(t);
-                        }
+                        // Закрытие — удаление карточки из панели (окна у виджета нет).
+                        crate::remove_widget(id);
                         win::invalidate(hwnd);
                     }
                     Some(HitWhat::CloseButton) => {
@@ -155,15 +151,20 @@ pub unsafe extern "system" fn manager_proc(
 /// Меню активного виджета, вызванное из диспетчера.
 unsafe fn show_widget_menu(owner: HWND, id: u64, sx: i32, sy: i32) {
     unsafe {
-        let info = crate::with_app(|app| app.widget_info(id));
-        let (color, topmost, wh) = match info {
-            Some(v) => v,
+        let color = match crate::with_app(|app| {
+            app.widgets.iter().find_map(|w| {
+                w.try_borrow()
+                    .ok()
+                    .filter(|i| i.cfg.id == id)
+                    .map(|i| i.cfg.color)
+            })
+        }) {
+            Some(c) => c,
             None => return,
         };
 
         let menu = CreatePopupMenu().unwrap_or_default();
         win::append_menu(menu, 1, "Цвет фона…", false);
-        win::append_menu(menu, 2, "Поверх всех окон", topmost);
         win::append_sep(menu);
         win::append_menu(menu, 9, "Закрыть виджет", false);
 
@@ -174,16 +175,15 @@ unsafe fn show_widget_menu(owner: HWND, id: u64, sx: i32, sy: i32) {
             1 => {
                 if let Some(rgb) = win::pick_color(owner, color) {
                     crate::with_app(|app| app.set_widget_color(id, rgb));
-                    win::invalidate(wh);
+                    if let Some(p) = crate::with_app(|app| app.panel) {
+                        win::invalidate(p);
+                    }
                     win::invalidate(owner);
                 }
             }
-            2 => {
-                crate::with_app(|app| app.toggle_widget_topmost(id));
-                win::invalidate(owner);
-            }
             9 => {
-                let _ = DestroyWindow(wh);
+                crate::remove_widget(id);
+                win::invalidate(owner);
             }
             _ => {}
         }
@@ -300,7 +300,7 @@ fn paint_manager(app: &mut crate::App, p: &Painter, rc: &RECT) {
             DT_LEFT | DT_WORDBREAK,
         );
     }
-    for inst in widgets {
+    for (wi, inst) in widgets.iter().enumerate() {
         let i = inst.borrow();
         let row = rect(0, y, w, p.sc(ROW));
         let boxrc = rect(
@@ -323,15 +323,7 @@ fn paint_manager(app: &mut crate::App, p: &Painter, rc: &RECT) {
         p.fill(&swatch, i.cfg.color);
         p.text(
             &rect(p.sc(MARGIN) + p.sc(24), y, w - p.sc(110), p.sc(ROW)),
-            &format!(
-                "{}  ·  {}",
-                i.kind.title,
-                if i.cfg.topmost {
-                    "поверх всех окон"
-                } else {
-                    "на рабочем столе"
-                }
-            ),
+            &format!("{}  ·  карточка №{}", i.kind.title, wi + 1),
             11,
             false,
             fg,
@@ -368,7 +360,7 @@ fn paint_manager(app: &mut crate::App, p: &Painter, rc: &RECT) {
     );
     p.text(
         &rect(p.sc(MARGIN), h - p.sc(32), w - p.sc(32), p.sc(32)),
-        "ЛКМ — перетащить виджет · ПКМ — меню · иконка в трее — выход",
+        "ЛКМ — добавить / закрыть · ПКМ — меню · трей — скрыть панель",
         9,
         false,
         dim,

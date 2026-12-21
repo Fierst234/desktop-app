@@ -12,12 +12,18 @@ use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use crate::config::WidgetConfig;
 use crate::win::Painter;
 
-/// Контекст, через который виджет получает окно, DPI и свой конфиг.
+/// Контекст, через который виджет получает окно панели, DPI, карточку и свой конфиг.
 pub struct Ctx<'a> {
+    /// Окно общей панели (родитель дочерних контролов, владелец меню/диалогов).
     pub hwnd: HWND,
     pub dpi: u32,
     pub cfg: &'a mut WidgetConfig,
+    /// Прямоугольник карточки виджета в клиентских координатах панели.
+    pub card: RECT,
+    /// База идентификаторов дочерних контролов виджета (диапазон 100 id).
+    pub ctrl_base: usize,
     pub(crate) dirty: Cell<bool>,
+    pub(crate) relayout: Cell<bool>,
 }
 
 impl<'a> Ctx<'a> {
@@ -29,33 +35,58 @@ impl<'a> Ctx<'a> {
     pub fn is_dirty(&self) -> bool {
         self.dirty.get()
     }
+
+    /// Попросить хост пересчитать раскладку карточек (например, виджет изменил высоту).
+    pub fn request_layout(&self) {
+        self.relayout.set(true);
+    }
+
+    pub fn layout_requested(&self) -> bool {
+        self.relayout.get()
+    }
+
+    /// Глобальный id дочернего контрола с локальным номером `local` (< 100).
+    pub fn ctrl_id(&self, local: usize) -> usize {
+        self.ctrl_base + local
+    }
+
+    pub fn card_w(&self) -> i32 {
+        self.card.right - self.card.left
+    }
+
+    pub fn card_h(&self) -> i32 {
+        self.card.bottom - self.card.top
+    }
 }
 
 /// Обработчик сообщений виджета. Все методы необязательны.
+///
+/// Виджеты живут карточками внутри общей панели: окон у них нет, `ctx.hwnd` —
+/// окно панели, а координаты кликов/наведения — клиентские координаты панели.
 pub trait WidgetHandler {
-    /// Окно создано (можно создать дочерние контролы и таймеры).
+    /// Виджет добавлен на панель (можно создать дочерние контролы на `ctx.hwnd`).
     fn on_create(&mut self, _ctx: &mut Ctx) {}
 
-    /// Отрисовка. `rc` — клиентская область окна.
+    /// Отрисовка карточки. `rc` — прямоугольник карточки в координатах панели.
     fn on_paint(&mut self, _ctx: &mut Ctx, _p: &Painter, _rc: &RECT) {}
 
-    /// Клик ЛКМ без перетаскивания (клиентские координаты).
+    /// Клик ЛКМ по карточке (координаты панели).
     fn on_click(&mut self, _ctx: &mut Ctx, _x: i32, _y: i32) {}
 
     /// Клик ПКМ. Верни `true`, если виджет обработал его сам —
-    /// тогда хост не покажет стандартное меню (цвет / поверх всех / закрыть).
+    /// тогда хост не покажет меню карточки (цвет / пункты виджета / закрыть).
     fn on_rclick(&mut self, _ctx: &mut Ctx, _x: i32, _y: i32) -> bool {
         false
     }
 
     fn on_mousemove(&mut self, _ctx: &mut Ctx, _x: i32, _y: i32) {}
 
-    /// Прокрутка колеса мыши.
+    /// Прокрутка колеса мыши над карточкой.
     fn on_wheel(&mut self, _ctx: &mut Ctx, _up: bool) {}
 
     fn on_timer(&mut self, _ctx: &mut Ctx) {}
 
-    /// Уведомление от дочернего контрола (id контрола, код уведомления).
+    /// Уведомление от дочернего контрола (локальный id контрола, код уведомления).
     fn on_command(&mut self, _ctx: &mut Ctx, _id: usize, _code: usize) {}
 
     /// Отрисовка owner-draw кнопки.
@@ -74,7 +105,16 @@ pub trait WidgetHandler {
     /// Выбран дополнительный пункт меню (id >= 100).
     fn on_menu(&mut self, _ctx: &mut Ctx, _id: usize) {}
 
-    /// Окно уничтожается (убери дочерние контролы и таймеры).
+    /// Пересчёт раскладки: передвинуть дочерние контролы под `ctx.card`.
+    fn on_layout(&mut self, _ctx: &mut Ctx) {}
+
+    /// Желаемая высота карточки в логических единицах 96 DPI
+    /// (`None` — взять `WidgetKind::size.1`).
+    fn desired_height(&self, _cfg: &WidgetConfig) -> Option<i32> {
+        None
+    }
+
+    /// Виджет убран с панели (убери дочерние контролы; окна виджета больше нет).
     fn on_destroy(&mut self, _ctx: &mut Ctx) {}
 }
 
@@ -102,7 +142,7 @@ pub fn registry() -> &'static [WidgetKind] {
             title: "Часы",
             hint: "Время и дата",
             size: (180, 110),
-            color: 0x1A1A22,
+            color: crate::win::CARD_BG,
             create: crate::widgets::clock::Clock::new,
         },
         WidgetKind {
@@ -110,7 +150,7 @@ pub fn registry() -> &'static [WidgetKind] {
             title: "Календарь",
             hint: "Месяц, «сегодня» акцентом",
             size: (280, 300),
-            color: 0x1E1E2A,
+            color: crate::win::CARD_BG,
             create: crate::widgets::calendar::Calendar::new,
         },
         WidgetKind {
@@ -118,7 +158,7 @@ pub fn registry() -> &'static [WidgetKind] {
             title: "Задачи",
             hint: "Список дел с отметками",
             size: (240, 330),
-            color: 0x191920,
+            color: crate::win::CARD_BG,
             create: crate::widgets::tasks::Tasks::new,
         },
         WidgetKind {
@@ -126,7 +166,7 @@ pub fn registry() -> &'static [WidgetKind] {
             title: "Приложения",
             hint: "Запуск выбранных программ",
             size: (220, 280),
-            color: 0x20202A,
+            color: crate::win::CARD_BG,
             create: crate::widgets::apps::Apps::new,
         },
         WidgetKind {
@@ -134,7 +174,7 @@ pub fn registry() -> &'static [WidgetKind] {
             title: "Папка",
             hint: "Группа приложений (до ~10)",
             size: (96, 96),
-            color: 0x1C2030,
+            color: crate::win::CARD_BG,
             create: crate::widgets::folder::Folder::new,
         },
     ]

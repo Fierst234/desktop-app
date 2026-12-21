@@ -4,16 +4,23 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    FrameRect, InvalidateRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT,
-    DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HBRUSH, HDC, HFONT, HGDIOBJ,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+use windows::core::{PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMSBT_TRANSIENTWINDOW,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
+    DrawTextW, EndPaint, FillRect, FrameRect, InvalidateRect, RoundRect, ScreenToClient,
+    SelectClipRgn, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CENTER,
+    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HBRUSH, HDC, HFONT, HGDIOBJ, HRGN,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_NULL, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Controls::Dialogs::{
     ChooseColorW, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, OFN_FILEMUSTEXIST,
@@ -24,16 +31,18 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, PostMessageW,
-    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, MB_ICONERROR,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MENU_ITEM_FLAGS, MessageBoxW, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WM_COMMAND, WM_CTLCOLOREDIT, WM_DRAWITEM, WM_ERASEBKGND, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_VISIBLE, WINDOW_EX_STYLE,
+    AppendMenuW, CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetDlgCtrlID,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer,
+    PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HMENU, MB_ICONERROR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MENU_ITEM_FLAGS,
+    MessageBoxW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WNDCLASSEXW, WS_CHILD,
+    WS_VISIBLE, WINDOW_EX_STYLE,
 };
 
 // ---------- строки ----------
@@ -47,16 +56,27 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 
 // ---------- палитра ----------
 
-/// Акцентный цвет (выделение «сегодня», чекбоксы, кнопки).
-pub const ACCENT: u32 = 0x7AA2F7;
+/// Акцентный цвет (iOS systemBlue, тёмная тема).
+pub const ACCENT: u32 = 0x0A84FF;
 
-/// Цвета плиток приложений.
+/// Цвета плиток приложений (палитра iOS).
 pub const TILE_COLORS: [u32; 7] = [
-    0x7AA2F7, 0x9ECE6A, 0xF7768E, 0xBB9AF7, 0x7DCFFF, 0xE0AF68, 0x73DACA,
+    0x0A84FF, 0x30D158, 0xFF9F0A, 0xFF375F, 0xBF5AF2, 0x40C8E0, 0xFFD60A,
 ];
 
+/// Основной текст (iOS label, тёмная тема).
+pub const LIGHT_TEXT: u32 = 0xF5F5F7;
 pub const DARK_TEXT: u32 = 0x16161C;
-pub const LIGHT_TEXT: u32 = 0xF2F2F7;
+
+/// Фон панели-фолбэка, когда акрил недоступен.
+pub const PANEL_BG: u32 = 0x1C1C22;
+/// Цвет карточек по умолчанию (единый, как в Control Center).
+pub const CARD_BG: u32 = 0x232329;
+/// Акцент закрытия («×»).
+pub const DANGER: u32 = 0xFF453A;
+
+/// Радиус скругления карточек в логических единицах 96 DPI.
+pub const CARD_RADIUS: i32 = 12;
 
 pub fn lum(rgb: u32) -> f32 {
     let ch = |shift: u32| ((rgb >> shift) & 0xFF) as f32 / 255.0;
@@ -163,6 +183,13 @@ pub fn lp_xy(lp: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+/// Знаковые координаты из LPARAM (экранные координаты WM_CONTEXTMENU и т. п.).
+pub fn lp_xy_signed(lp: LPARAM) -> (i32, i32) {
+    let x = (lp.0 & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
 pub fn cursor_pos() -> (i32, i32) {
     unsafe {
         let mut p = POINT::default();
@@ -173,6 +200,24 @@ pub fn cursor_pos() -> (i32, i32) {
 
 pub fn screen_size() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+/// Размер клиентской области окна.
+pub fn client_rect(hwnd: HWND) -> RECT {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    rc
+}
+
+/// Экранные координаты → клиентские координаты окна.
+pub fn screen_to_client(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
+    unsafe {
+        let mut p = POINT { x, y };
+        let _ = ScreenToClient(hwnd, &mut p);
+        (p.x, p.y)
+    }
 }
 
 // ---------- рисование ----------
@@ -223,6 +268,54 @@ pub fn frame(hdc: HDC, rc: &RECT, rgb: u32) {
     }
 }
 
+/// Залить скруглённый прямоугольник (радиус в физических пикселях).
+pub fn fill_rounded(hdc: HDC, rc: &RECT, rgb: u32, radius: i32) {
+    unsafe {
+        let br = CreateSolidBrush(colorref(rgb));
+        let pen = CreatePen(PS_NULL, 0, COLORREF(0));
+        let old_br = SelectObject(hdc, HGDIOBJ(br.0));
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = RoundRect(
+            hdc,
+            rc.left,
+            rc.top,
+            rc.right,
+            rc.bottom,
+            radius * 2,
+            radius * 2,
+        );
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(br.0));
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    }
+}
+
+/// Установить скруглённую область отсечения для рисования карточки.
+pub fn clip_round(hdc: HDC, rc: &RECT, radius: i32) {
+    unsafe {
+        let rgn = CreateRoundRectRgn(
+            rc.left,
+            rc.top,
+            rc.right + 1,
+            rc.bottom + 1,
+            radius * 2,
+            radius * 2,
+        );
+        if !rgn.0.is_null() {
+            let _ = SelectClipRgn(hdc, rgn);
+            let _ = DeleteObject(HGDIOBJ(rgn.0));
+        }
+    }
+}
+
+/// Сбросить область отсечения (вся клиентская область).
+pub fn clip_reset(hdc: HDC) {
+    unsafe {
+        let _ = SelectClipRgn(hdc, HRGN(std::ptr::null_mut()));
+    }
+}
+
 pub fn draw_text(hdc: HDC, rc: &RECT, s: &str, font: HFONT, rgb: u32, flags: DRAW_TEXT_FORMAT) -> i32 {
     unsafe {
         let old = SelectObject(hdc, HGDIOBJ(font.0));
@@ -253,6 +346,11 @@ impl Painter {
 
     pub fn frame(&self, rc: &RECT, rgb: u32) {
         frame(self.hdc, rc, rgb)
+    }
+
+    /// Скруглённый прямоугольник; `radius` — в логических единицах 96 DPI.
+    pub fn fill_rounded(&self, rc: &RECT, rgb: u32, radius: i32) {
+        fill_rounded(self.hdc, rc, rgb, self.sc(radius))
     }
 
     pub fn text(&self, rc: &RECT, s: &str, pt: i32, bold: bool, rgb: u32, flags: DRAW_TEXT_FORMAT) {
@@ -286,18 +384,122 @@ pub fn invalidate(hwnd: HWND) {
     }
 }
 
-/// Изменить размер окна, не меняя позицию и Z-порядок (без активации).
-pub fn set_window_size(hwnd: HWND, w: i32, h: i32) {
+/// Переместить и изменить размер окна/контрола без активации.
+pub fn move_window(hwnd: HWND, rc: &RECT) {
+    if hwnd.0.is_null() {
+        return;
+    }
     unsafe {
         let _ = SetWindowPos(
             hwnd,
             None,
-            0,
-            0,
-            w,
-            h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            rc.left,
+            rc.top,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
         );
+    }
+}
+
+/// Показать или скрыть окно.
+pub fn show_window(hwnd: HWND, show: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(hwnd, if show { SW_SHOWNORMAL } else { SW_HIDE });
+    }
+}
+
+/// Идентификатор дочернего контрола.
+pub fn ctrl_id_of(hwnd: HWND) -> usize {
+    unsafe { GetDlgCtrlID(hwnd).max(0) as usize }
+}
+
+/// Запросить WM_MOUSELEAVE при уходе курсора с окна.
+pub fn track_leave(hwnd: HWND) {
+    unsafe {
+        let mut t = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        let _ = TrackMouseEvent(&mut t);
+    }
+}
+
+// ---------- акрил / стекло ----------
+
+const WCA_ACCENT_POLICY: u32 = 19;
+const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+/// Тёмный тинт стекла: AABBGGRR, альфа ~0xE0, цвет #1C1C22.
+const ACRYLIC_TINT: u32 = 0xE01C1C22;
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attribute: u32,
+    data: *mut core::ffi::c_void,
+    size: u32,
+}
+
+/// Включить полупрозрачное стекло на окне.
+///
+/// Основной путь — `SetWindowCompositionAttribute` (акрил, Win10 1803+),
+/// дополнительно — системный backdrop и скругление углов DWM (Win11 22H2+).
+/// Возвращает `true`, если хотя бы один путь включился.
+pub fn enable_acrylic(hwnd: HWND) -> bool {
+    unsafe {
+        // Win11 22H2+: системный акриловый backdrop и скругление углов окна.
+        let backdrop = DWMSBT_TRANSIENTWINDOW;
+        let backdrop_ok = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_ok();
+        let corner = DWMWCP_ROUND;
+        let corner_ok = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_ok();
+
+        // Win10 1803+: акрил через недокументированный SetWindowCompositionAttribute.
+        let mut accent_ok = false;
+        if let Ok(hmod) = GetModuleHandleW(PCWSTR(to_wide("user32.dll").as_ptr())) {
+            let name = b"SetWindowCompositionAttribute\0";
+            if let Some(proc) = GetProcAddress(hmod, PCSTR(name.as_ptr())) {
+                let f: unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32 =
+                    std::mem::transmute(proc);
+                let mut policy = AccentPolicy {
+                    accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                    accent_flags: 2,
+                    gradient_color: ACRYLIC_TINT,
+                    animation_id: 0,
+                };
+                let mut data = WindowCompositionAttribData {
+                    attribute: WCA_ACCENT_POLICY,
+                    data: &mut policy as *mut _ as *mut core::ffi::c_void,
+                    size: std::mem::size_of::<AccentPolicy>() as u32,
+                };
+                accent_ok = f(hwnd, &mut data) != 0;
+            }
+        }
+        let _ = corner_ok;
+        accent_ok || backdrop_ok
     }
 }
 

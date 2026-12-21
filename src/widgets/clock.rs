@@ -46,14 +46,6 @@ const MONTHS: [&str; 12] = [
 ];
 
 impl WidgetHandler for Clock {
-    fn on_create(&mut self, ctx: &mut Ctx) {
-        win::start_timer(ctx.hwnd, 1, 500);
-    }
-
-    fn on_destroy(&mut self, ctx: &mut Ctx) {
-        win::stop_timer(ctx.hwnd, 1);
-    }
-
     fn on_paint(&mut self, ctx: &mut Ctx, p: &Painter, rc: &RECT) {
         let t = win::now();
         let bg = ctx.cfg.color;
@@ -105,10 +97,6 @@ impl WidgetHandler for Clock {
         let s = !ctx.cfg.opt_bool("seconds");
         ctx.cfg.set_bool("seconds", s);
         ctx.save();
-        win::invalidate(ctx.hwnd);
-    }
-
-    fn on_timer(&mut self, ctx: &mut Ctx) {
         win::invalidate(ctx.hwnd);
     }
 

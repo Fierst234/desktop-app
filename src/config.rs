@@ -92,6 +92,30 @@ impl WidgetConfig {
     }
 }
 
+/// Настройки общей панели виджетов.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PanelConfig {
+    /// Отступ панели от краёв экрана в процентах (15 → 15%…70% экрана).
+    #[serde(default = "fifteen")]
+    pub margin_percent: u32,
+    /// Панель скрыта в трее.
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+fn fifteen() -> u32 {
+    15
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            margin_percent: fifteen(),
+            hidden: false,
+        }
+    }
+}
+
 /// Корневой конфиг приложения.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct AppConfig {
@@ -100,6 +124,9 @@ pub struct AppConfig {
     /// Следующий свободный идентификатор виджета.
     #[serde(default)]
     pub next_id: u64,
+    /// Настройки панели (обратно совместимо: в старых конфигах поля нет).
+    #[serde(default)]
+    pub panel: PanelConfig,
 }
 
 pub fn config_path() -> PathBuf {

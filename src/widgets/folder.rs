@@ -13,20 +13,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CHILD, WS_VISIBLE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
-use crate::config::AppItem;
+use crate::config::{AppItem, WidgetConfig};
 use crate::registry::{Ctx, WidgetHandler};
 use crate::win::{self, contains, Painter};
 use crate::widgets::apps::{add_app, first_letter, paint_grid, remove_menu};
 
 const MENU_ADD: usize = 100;
 const MENU_RENAME: usize = 101;
-const ID_EDIT: usize = 1010;
-const ID_OK: usize = 1011;
+const ID_EDIT: usize = 10;
+const ID_OK: usize = 11;
 
 const EN_KILLFOCUS: usize = 0x200;
 const EM_SETSEL: u32 = 0x00B1;
 
-const EXPANDED_W: i32 = 220;
 const HDR: i32 = 36;
 const ROW: i32 = 38;
 const COLLAPSED_TILE: i32 = 56;
@@ -60,15 +59,44 @@ impl Folder {
         self.finish_rename(ctx);
         self.expanded = false;
         self.scroll = 0;
-        win::set_window_size(ctx.hwnd, ctx.cfg.w, ctx.cfg.h);
+        ctx.request_layout();
         win::invalidate(ctx.hwnd);
     }
 
     fn expand(&mut self, ctx: &mut Ctx) {
         self.expanded = true;
-        let (w, h) = expanded_size(ctx);
-        win::set_window_size(ctx.hwnd, w, h);
+        ctx.request_layout();
         win::invalidate(ctx.hwnd);
+    }
+
+    /// Прямоугольник оверлея переименования в координатах панели.
+    fn rename_host_rect(ctx: &Ctx) -> RECT {
+        let dpi = ctx.dpi;
+        let c = &ctx.card;
+        let w = c.right - c.left;
+        let margin = win::sc(8, dpi);
+        win::rect(
+            c.left + margin,
+            c.top + win::sc(4, dpi),
+            (w - margin * 2).max(win::sc(60, dpi)),
+            win::sc(28, dpi),
+        )
+    }
+
+    fn layout_rename(&self, ctx: &Ctx) {
+        if self.host.0.is_null() {
+            return;
+        }
+        let dpi = ctx.dpi;
+        let rc_host = Self::rename_host_rect(ctx);
+        win::move_window(self.host, &rc_host);
+        let host_w = rc_host.right - rc_host.left;
+        let host_h = rc_host.bottom - rc_host.top;
+        let btn_w = win::sc(28, dpi);
+        let gap = win::sc(4, dpi);
+        let edit_w = (host_w - btn_w - gap).max(win::sc(40, dpi));
+        win::move_window(self.edit, &win::rect(0, 0, edit_w, host_h));
+        win::move_window(self.btn, &win::rect(edit_w + gap, 0, btn_w, host_h));
     }
 
     fn start_rename(&mut self, ctx: &mut Ctx) {
@@ -77,13 +105,10 @@ impl Folder {
         }
         if !self.expanded {
             self.expanded = true;
-            let (w, h) = expanded_size(ctx);
-            win::set_window_size(ctx.hwnd, w, h);
+            ctx.request_layout();
         }
         let dpi = ctx.dpi;
-        let (full_w, _) = expanded_size(ctx);
-        let margin = win::sc(8, dpi);
-        let rc_host = win::rect(margin, win::sc(4, dpi), full_w - margin * 2, win::sc(28, dpi));
+        let rc_host = Self::rename_host_rect(ctx);
         let host_w = rc_host.right - rc_host.left;
         let host_h = rc_host.bottom - rc_host.top;
         let host = win::create_child_host(ctx.hwnd, &rc_host, ctx.cfg.color);
@@ -98,6 +123,8 @@ impl Folder {
         let edit_w = (host_w - btn_w - gap).max(win::sc(40, dpi));
         let hinst = win::hinst();
         let name = folder_name(ctx);
+        let edit_id = ctx.ctrl_id(ID_EDIT);
+        let ok_id = ctx.ctrl_id(ID_OK);
 
         let class_edit = win::to_wide("EDIT");
         let text = win::to_wide(&name);
@@ -112,7 +139,7 @@ impl Folder {
                 edit_w,
                 host_h,
                 host,
-                HMENU(ID_EDIT as usize as *mut core::ffi::c_void),
+                HMENU(edit_id as usize as *mut core::ffi::c_void),
                 hinst,
                 None,
             )
@@ -132,7 +159,7 @@ impl Folder {
                 btn_w,
                 host_h,
                 host,
-                HMENU(ID_OK as usize as *mut core::ffi::c_void),
+                HMENU(ok_id as usize as *mut core::ffi::c_void),
                 hinst,
                 None,
             )
@@ -191,18 +218,6 @@ fn folder_name(ctx: &Ctx) -> String {
         .unwrap_or_else(|| "Папка".to_string())
 }
 
-/// Размер развёрнутого окна в физических пикселях: 36 (шапка) + строки + 8.
-fn expanded_size(ctx: &Ctx) -> (i32, i32) {
-    let items: Vec<AppItem> = ctx.cfg.opt_items("items");
-    let h = if items.is_empty() {
-        120
-    } else {
-        let rows = ((items.len() + 1) / 2) as i32;
-        HDR + rows * ROW + 8
-    };
-    (win::sc(EXPANDED_W, ctx.dpi), win::sc(h, ctx.dpi))
-}
-
 impl WidgetHandler for Folder {
     fn on_paint(&mut self, ctx: &mut Ctx, p: &Painter, rc: &RECT) {
         let bg = ctx.cfg.color;
@@ -218,9 +233,9 @@ impl WidgetHandler for Folder {
         if !self.expanded {
             // ---- свёрнутый вид: плитка + имя + счётчик ----
             let sz = p.sc(COLLAPSED_TILE);
-            let tile = win::rect(rc.left + (w - sz) / 2, rc.top + p.sc(6), sz, sz);
+            let tile = win::rect(rc.left + (w - sz) / 2, rc.top + p.sc(20), sz, sz);
             let color = win::tile_color(&name);
-            p.fill(&tile, color);
+            p.fill_rounded(&tile, color, 14);
             p.text(
                 &tile,
                 &first_letter(&name),
@@ -231,7 +246,7 @@ impl WidgetHandler for Folder {
             );
             let name_rc = win::rect(
                 rc.left + p.sc(3),
-                tile.bottom + p.sc(2),
+                tile.bottom + p.sc(4),
                 w - p.sc(6),
                 p.sc(14),
             );
@@ -245,7 +260,7 @@ impl WidgetHandler for Folder {
             );
             let count_rc = win::rect(
                 rc.left + p.sc(3),
-                rc.top + h - p.sc(15),
+                rc.top + h - p.sc(18),
                 w - p.sc(6),
                 p.sc(13),
             );
@@ -273,7 +288,7 @@ impl WidgetHandler for Folder {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
         p.text(
-            &win::rect(rc.left + p.sc(34), rc.top + p.sc(6), w - p.sc(44), p.sc(24)),
+            &win::rect(rc.left + p.sc(34), rc.top + p.sc(6), w - p.sc(64), p.sc(24)),
             &name,
             11,
             true,
@@ -282,7 +297,7 @@ impl WidgetHandler for Folder {
         );
 
         let top = rc.top + p.sc(HDR);
-        let bottom = rc.bottom - p.sc(4);
+        let bottom = rc.bottom - p.sc(8);
         self.max_scroll = paint_grid(
             p,
             rc,
@@ -324,8 +339,7 @@ impl WidgetHandler for Folder {
         }
         let handled = remove_menu(ctx, &self.cells, x, y);
         if handled {
-            let (w, h) = expanded_size(ctx);
-            win::set_window_size(ctx.hwnd, w, h);
+            ctx.request_layout();
             win::invalidate(ctx.hwnd);
         }
         handled
@@ -347,6 +361,20 @@ impl WidgetHandler for Folder {
         }
     }
 
+    fn on_layout(&mut self, ctx: &mut Ctx) {
+        self.layout_rename(ctx);
+    }
+
+    fn desired_height(&self, cfg: &WidgetConfig) -> Option<i32> {
+        if !self.expanded {
+            return Some(120);
+        }
+        let items: Vec<AppItem> = cfg.opt_items("items");
+        let rows = ((items.len() + 1) / 2) as i32;
+        // 36 (шапка) + строки + 16 (нижний отступ), но не меньше свёрнутой.
+        Some((HDR + rows * ROW + 16).max(120))
+    }
+
     fn menu_items(&mut self, _ctx: &mut Ctx) -> Vec<(usize, String, bool)> {
         vec![
             (MENU_ADD, "Добавить приложение…".into(), false),
@@ -359,8 +387,7 @@ impl WidgetHandler for Folder {
             MENU_ADD => {
                 add_app(ctx);
                 if self.expanded {
-                    let (w, h) = expanded_size(ctx);
-                    win::set_window_size(ctx.hwnd, w, h);
+                    ctx.request_layout();
                 }
             }
             MENU_RENAME => self.start_rename(ctx),

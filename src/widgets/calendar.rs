@@ -112,7 +112,8 @@ impl WidgetHandler for Calendar {
         // ---- заголовок: ‹ Декабрь 2026 › ----
         let hdr = p.sc(40);
         self.rc_prev = win::rect(rc.left + p.sc(6), rc.top + p.sc(8), p.sc(30), p.sc(26));
-        self.rc_next = win::rect(rc.right - p.sc(36), rc.top + p.sc(8), p.sc(30), p.sc(26));
+        // Правее оставляем место под «×» панели (верхний правый угол 22×22).
+        self.rc_next = win::rect(rc.right - p.sc(60), rc.top + p.sc(8), p.sc(30), p.sc(26));
         p.text(
             &self.rc_prev,
             "‹",
@@ -131,7 +132,7 @@ impl WidgetHandler for Calendar {
         );
         let title = format!("{} {}", MONTHS[(self.month - 1) as usize % 12], self.year);
         p.text(
-            &win::rect(rc.left + p.sc(40), rc.top + p.sc(8), w - p.sc(80), p.sc(26)),
+            &win::rect(rc.left + p.sc(40), rc.top + p.sc(8), w - p.sc(100), p.sc(26)),
             &title,
             12,
             true,

@@ -125,7 +125,7 @@ pub fn paint_grid(
         }
         cells.push((cell, i));
         let color = win::tile_color(&item.name);
-        p.fill(&tile, color);
+        p.fill_rounded(&tile, color, 8);
         p.text(
             &tile,
             &first_letter(&item.name),
@@ -208,9 +208,9 @@ impl WidgetHandler for Apps {
 
         p.fill(rc, bg);
 
-        // заголовок + счётчик
+        // заголовок + счётчик (с отступом справа под «×» панели)
         p.text(
-            &win::rect(rc.left + p.sc(12), rc.top + p.sc(10), w - p.sc(72), p.sc(20)),
+            &win::rect(rc.left + p.sc(12), rc.top + p.sc(10), w - p.sc(96), p.sc(20)),
             "Приложения",
             12,
             true,
@@ -219,7 +219,7 @@ impl WidgetHandler for Apps {
         );
         let counter = items.len().to_string();
         p.text(
-            &win::rect(rc.left + w - p.sc(72), rc.top + p.sc(10), p.sc(62), p.sc(20)),
+            &win::rect(rc.left + w - p.sc(92), rc.top + p.sc(10), p.sc(56), p.sc(20)),
             &counter,
             10,
             false,
