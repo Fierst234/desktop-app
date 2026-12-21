@@ -269,10 +269,15 @@ pub fn screen_to_client(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
 // ---------- рисование ----------
 
 pub fn make_font(dpi: u32, pt: i32, bold: bool, strike: bool) -> HFONT {
+    make_font_face(dpi, pt, bold, strike, "Segoe UI")
+}
+
+/// Шрифт с произвольным семейством (например, «Segoe UI Symbol» для глифов).
+pub fn make_font_face(dpi: u32, pt: i32, bold: bool, strike: bool, face: &str) -> HFONT {
     let height = -(pt * dpi as i32) / 72;
     let weight = if bold { 600 } else { 400 };
     unsafe {
-        let face = to_wide("Segoe UI");
+        let face = to_wide(face);
         CreateFontW(
             height,
             0,
@@ -405,6 +410,22 @@ impl Painter {
         delete_font(f);
     }
 
+    /// Текст заданным семейством (для символьных глифов).
+    pub fn text_face(
+        &self,
+        rc: &RECT,
+        s: &str,
+        pt: i32,
+        bold: bool,
+        rgb: u32,
+        flags: DRAW_TEXT_FORMAT,
+        face: &str,
+    ) {
+        let f = make_font_face(self.dpi, pt, bold, false, face);
+        draw_text(self.hdc, rc, s, f, rgb, flags);
+        delete_font(f);
+    }
+
     pub fn text_strike(&self, rc: &RECT, s: &str, pt: i32, rgb: u32, flags: DRAW_TEXT_FORMAT) {
         let f = make_font(self.dpi, pt, false, true);
         draw_text(self.hdc, rc, s, f, rgb, flags);
@@ -478,10 +499,12 @@ pub fn track_leave(hwnd: HWND) {
 
 // ---------- акрил / стекло ----------
 
+/// Тинт акрилового стекла панели в формате градиента AABBGGRR:
+/// альфа 0x7D (~49%), цвет #2A2A32 (чуть синее, чем нейтральный серый).
+pub const PANEL_TINT: u32 = 0x7D_32_2A_2A;
+
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
-/// Тёмный тинт стекла: AABBGGRR, альфа ~0xE0, цвет #1C1C22.
-const ACRYLIC_TINT: u32 = 0xE01C1C22;
 
 #[repr(C)]
 struct AccentPolicy {
@@ -533,7 +556,7 @@ pub fn enable_acrylic(hwnd: HWND) -> bool {
                 let mut policy = AccentPolicy {
                     accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
                     accent_flags: 2,
-                    gradient_color: ACRYLIC_TINT,
+                    gradient_color: PANEL_TINT,
                     animation_id: 0,
                 };
                 let mut data = WindowCompositionAttribData {

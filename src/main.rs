@@ -119,6 +119,8 @@ pub struct PanelState {
     pub rmenu_target: Option<u64>,
     /// Панель временно поднята для ввода текста (фокус в EDIT).
     pub input_active: bool,
+    /// Курсор над кнопкой настроек (шестерёнка в левом верхнем углу).
+    pub hover_settings: bool,
     /// Активные анимации живых карточек.
     pub anims: Vec<CardAnim>,
     /// Анимации исчезновения удалённых карточек.
@@ -141,6 +143,7 @@ impl Default for PanelState {
             rmenu_done: false,
             rmenu_target: None,
             input_active: false,
+            hover_settings: false,
             anims: Vec::new(),
             ghosts: Vec::new(),
             anim_running: false,
@@ -697,10 +700,18 @@ fn contains_close(card: &RECT, x: i32, y: i32, dpi: u32) -> bool {
     win::contains(&close_rect(card, dpi), x, y)
 }
 
+/// Кнопка настроек (шестерёнка) в левом верхнем углу панели: (6, 6, 24, 24) лог.
+fn settings_rect(dpi: u32) -> RECT {
+    let x = win::sc(6, dpi);
+    let y = win::sc(6, dpi);
+    let sz = win::sc(24, dpi);
+    win::rect(x, y, sz, sz)
+}
+
 // ------------------------------------------------------- отрисовка панели
 
 unsafe fn paint_panel(hwnd: HWND, hdc: HDC) {
-    let (client, dpi, acrylic, cards, anims, ghosts, widgets, hover, hover_close) =
+    let (client, dpi, acrylic, cards, anims, ghosts, widgets, hover, hover_close, hover_settings) =
         with_app(|app| {
             let client = win::client_rect(hwnd);
             let dpi = app.panel_state.dpi.max(96);
@@ -726,12 +737,36 @@ unsafe fn paint_panel(hwnd: HWND, hdc: HDC) {
                 widgets,
                 app.panel_state.hover,
                 app.panel_state.hover_close,
+                app.panel_state.hover_settings,
             )
         });
 
     // Фолбэк: если акрил недоступен — сплошной фон панели.
     if !acrylic {
         win::fill(hdc, &client, win::PANEL_BG);
+    }
+
+    // Кнопка настроек рисуется всегда в левом верхнем углу панели.
+    {
+        let btn = settings_rect(dpi);
+        let p = win::Painter { hdc, dpi };
+        if hover_settings {
+            p.fill_rounded(&btn, win::hover_of(win::PANEL_BG), 8);
+        }
+        let color = if hover_settings {
+            win::ACCENT
+        } else {
+            win::blend(win::PANEL_BG, win::LIGHT_TEXT, 0.55)
+        };
+        p.text_face(
+            &btn,
+            "⚙",
+            12,
+            false,
+            color,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            "Segoe UI Symbol",
+        );
     }
 
     let radius = win::sc(win::CARD_RADIUS, dpi);
@@ -887,8 +922,9 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_MOUSEMOVE => {
                 let (x, y) = win::lp_xy(lp);
                 let changed = with_app(|app| {
-                    let id = app.card_at(x, y);
                     let dpi = app.panel_state.dpi.max(96);
+                    let over_settings = win::contains(&settings_rect(dpi), x, y);
+                    let id = if over_settings { None } else { app.card_at(x, y) };
                     let close = match id {
                         Some(i) => app
                             .card_of(i)
@@ -897,10 +933,11 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         None => false,
                     };
                     let st = &mut app.panel_state;
-                    let ch = st.hover != id || st.hover_close != close;
+                    let ch = st.hover != id || st.hover_close != close || st.hover_settings != over_settings;
                     st.hover = id;
                     st.hover_pos = (x, y);
                     st.hover_close = close;
+                    st.hover_settings = over_settings;
                     ch
                 });
                 win::track_leave(hwnd);
@@ -915,9 +952,10 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_MOUSELEAVE => {
                 let changed = with_app(|app| {
                     let st = &mut app.panel_state;
-                    let ch = st.hover.is_some() || st.hover_close;
+                    let ch = st.hover.is_some() || st.hover_close || st.hover_settings;
                     st.hover = None;
                     st.hover_close = false;
+                    st.hover_settings = false;
                     ch
                 });
                 if changed {
@@ -927,6 +965,15 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = win::lp_xy(lp);
+                // Кнопка настроек важнее карточек: хит-тест до них.
+                let over_settings = with_app(|app| {
+                    let dpi = app.panel_state.dpi.max(96);
+                    win::contains(&settings_rect(dpi), x, y)
+                });
+                if over_settings {
+                    open_manager();
+                    return LRESULT(0);
+                }
                 if let Some(id) = with_app(|app| app.card_at(x, y)) {
                     let close = with_app(|app| {
                         let dpi = app.panel_state.dpi.max(96);
@@ -1411,6 +1458,7 @@ fn main() {
     };
     if !panel.0.is_null() {
         let acrylic = win::enable_acrylic(panel);
+        eprintln!("desktop-app: acrylic={}", acrylic);
         with_app(|app| {
             app.panel = Some(panel);
             app.panel_state.acrylic = acrylic;
