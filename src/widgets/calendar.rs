@@ -176,23 +176,31 @@ impl WidgetHandler for Calendar {
             let day = d + 1;
             let is_today = today.y == self.year && today.mo == self.month && today.d == day;
             let is_sel = self.selected == day;
-            if is_today {
-                p.fill(&cell, win::ACCENT);
-            } else if is_sel {
-                p.frame(&cell, win::ACCENT);
+            // Выбранный (не сегодня): скруглённое кольцо 2 лог. ед. — внешний
+            // прямоугольник ACCENT и внутренний цветом карточки.
+            if is_sel && !is_today {
+                let ring = p.sc(2);
+                p.fill_rounded(&cell, win::ACCENT, 6);
+                let inner = win::rect(
+                    cell.left + ring,
+                    cell.top + ring,
+                    (cell.right - cell.left - ring * 2).max(0),
+                    (cell.bottom - cell.top - ring * 2).max(0),
+                );
+                p.fill_rounded(&inner, bg, 4);
             }
+            // «Сегодня» рисуется поверх кольца (если день одновременно выбран).
+            if is_today {
+                p.fill_rounded(&cell, win::ACCENT, 6);
+            }
+            // Текст выбранного дня — semibold цветом основного текста (fg):
+            // контраст ACCENT на CARD_BG 4.28:1 ниже 4.5:1 для мелкого текста.
             p.text(
                 &cell,
                 &day.to_string(),
                 10,
-                is_today,
-                if is_today {
-                    win::DARK_TEXT
-                } else if is_sel {
-                    win::ACCENT
-                } else {
-                    fg
-                },
+                is_today || is_sel,
+                if is_today { win::DARK_TEXT } else { fg },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
             self.cells.push(cell);
