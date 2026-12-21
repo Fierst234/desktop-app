@@ -97,8 +97,30 @@ pub struct WidgetKind {
 /// Все доступные типы виджетов. **Новые виджеты добавляются в этот список.**
 pub fn registry() -> &'static [WidgetKind] {
     &[
-        // Виджеты появятся в следующих коммитах:
-        // clock / calendar / tasks / apps / folder
+        WidgetKind {
+            id: "clock",
+            title: "Часы",
+            hint: "Время и дата",
+            size: (180, 110),
+            color: 0x1A1A22,
+            create: crate::widgets::clock::Clock::new,
+        },
+        WidgetKind {
+            id: "calendar",
+            title: "Календарь",
+            hint: "Месяц, «сегодня» акцентом",
+            size: (280, 300),
+            color: 0x1E1E2A,
+            create: crate::widgets::calendar::Calendar::new,
+        },
+        WidgetKind {
+            id: "tasks",
+            title: "Задачи",
+            hint: "Список дел с отметками",
+            size: (240, 330),
+            color: 0x191920,
+            create: crate::widgets::tasks::Tasks::new,
+        },
     ]
 }
 

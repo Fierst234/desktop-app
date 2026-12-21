@@ -5,5 +5,6 @@
 //! 2. добавь `pub mod имя;` ниже;
 //! 3. добавь `WidgetKind` в список `registry::registry()`.
 
-// Виджеты (часы, календарь, задачи, приложения, папка) будут добавлены
-// в следующих коммитах.
+pub mod calendar;
+pub mod clock;
+pub mod tasks;
