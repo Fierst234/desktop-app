@@ -5,8 +5,8 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    SetBkColor, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, HDC,
+    SetBkColor, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC,
 };
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -193,10 +193,10 @@ impl WidgetHandler for Tasks {
             DT_RIGHT | DT_SINGLELINE,
         );
 
-        // скруглённая плашка под поле ввода и кнопку
+        // скруглённая плашка под поле ввода и кнопку (инсет 8 к скруглённому краю)
         let input_y = top_rc + h - p.sc(INPUT_H) - p.sc(8);
         p.fill_rounded(
-            &win::rect(left + p.sc(6), input_y, w - p.sc(12), p.sc(38)),
+            &win::rect(left + p.sc(8), input_y, w - p.sc(16), p.sc(38)),
             win::input_of(bg),
             9,
         );
@@ -210,24 +210,38 @@ impl WidgetHandler for Tasks {
         self.max_scroll = (total - (bottom - top)).max(0);
         self.scroll = self.scroll.clamp(0, self.max_scroll);
 
+        if items.is_empty() {
+            // пустое состояние: подсказка по центру области списка
+            let empty_h = p.sc(20);
+            let empty_y = top + (bottom - top - empty_h) / 2;
+            p.text(
+                &win::rect(left + p.sc(10), empty_y, w - p.sc(20), empty_h),
+                "Пока нет задач — добавь ниже",
+                10,
+                false,
+                dim,
+                DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX,
+            );
+        }
+
         for (i, t) in items.iter().enumerate() {
             let y = top + row_h * i as i32 - self.scroll;
             if y + row_h < top || y > bottom {
                 continue; // вне видимой области
             }
             let rc_row = win::rect(left + p.sc(10), y, w - p.sc(20), row_h);
-            // чекбокс
-            let boxsz = p.sc(14);
+            // чекбокс 16×16 r5, «✓» 11 pt/600 тёмным на ACCENT
+            let boxsz = p.sc(16);
             let boxy = y + (row_h - boxsz) / 2;
             let rc_box = win::rect(left + p.sc(12), boxy, boxsz, boxsz);
-            p.fill_rounded(&rc_box, win::blend(bg, fg, 0.18), 4);
+            p.fill_rounded(&rc_box, win::blend(bg, fg, 0.18), 5);
             if t.done {
-                p.fill_rounded(&rc_box, win::ACCENT, 4);
+                p.fill_rounded(&rc_box, win::ACCENT, 5);
                 p.text(
                     &rc_box,
                     "✓",
-                    9,
-                    false,
+                    11,
+                    true,
                     win::DARK_TEXT,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -315,7 +329,8 @@ impl WidgetHandler for Tasks {
 
     fn on_wheel(&mut self, ctx: &mut Ctx, up: bool) {
         if self.max_scroll > 0 {
-            self.scroll = (self.scroll + if up { -30 } else { 30 }).clamp(0, self.max_scroll);
+            let step = win::sc(30, ctx.dpi);
+            self.scroll = (self.scroll + if up { -step } else { step }).clamp(0, self.max_scroll);
             win::invalidate(ctx.hwnd);
         }
     }

@@ -208,9 +208,9 @@ impl WidgetHandler for Apps {
 
         p.fill(rc, bg);
 
-        // заголовок + счётчик (с отступом справа под «×» панели)
+        // заголовок + счётчик (эталон: ширина w−104, правый край счётчика w−40)
         p.text(
-            &win::rect(rc.left + p.sc(12), rc.top + p.sc(10), w - p.sc(96), p.sc(20)),
+            &win::rect(rc.left + p.sc(12), rc.top + p.sc(10), w - p.sc(104), p.sc(20)),
             "Приложения",
             12,
             true,
@@ -219,7 +219,7 @@ impl WidgetHandler for Apps {
         );
         let counter = items.len().to_string();
         p.text(
-            &win::rect(rc.left + w - p.sc(92), rc.top + p.sc(10), p.sc(56), p.sc(20)),
+            &win::rect(rc.left + w - p.sc(96), rc.top + p.sc(10), p.sc(56), p.sc(20)),
             &counter,
             10,
             false,
@@ -228,7 +228,7 @@ impl WidgetHandler for Apps {
         );
 
         let top = rc.top + p.sc(HDR);
-        let bottom = rc.bottom - p.sc(4);
+        let bottom = rc.bottom - p.sc(8);
         self.max_scroll = paint_grid(
             p,
             rc,

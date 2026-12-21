@@ -65,7 +65,10 @@ impl WidgetHandler for Clock {
         } else {
             format!("{:02}:{:02}", t.h, t.mi)
         };
-        let rc_time = win::rect(rc.left, y0, rc.right - rc.left, p.sc(48));
+        // Горизонтальный инсет 10 — боксы не упираются в скруглённые края.
+        let box_x = rc.left + p.sc(10);
+        let box_w = (rc.right - rc.left - p.sc(20)).max(0);
+        let rc_time = win::rect(box_x, y0, box_w, p.sc(48));
         p.text(
             &rc_time,
             &s,
@@ -82,12 +85,7 @@ impl WidgetHandler for Clock {
                 t.d,
                 MONTHS[(t.mo as usize - 1) % 12]
             );
-            let rc_date = win::rect(
-                rc.left,
-                y0 + p.sc(52),
-                rc.right - rc.left,
-                p.sc(18),
-            );
+            let rc_date = win::rect(box_x, y0 + p.sc(52), box_w, p.sc(18));
             p.text(
                 &rc_date,
                 &d,

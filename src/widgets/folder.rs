@@ -237,15 +237,16 @@ impl WidgetHandler for Folder {
             p.text(
                 &tile,
                 &first_letter(&name),
-                22,
+                24,
                 true,
                 win::DARK_TEXT,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
+            // инсет 8 к скруглённому краю карточки (радиус 12)
             let name_rc = win::rect(
-                rc.left + p.sc(3),
+                rc.left + p.sc(8),
                 tile.bottom + p.sc(4),
-                w - p.sc(6),
+                w - p.sc(16),
                 p.sc(14),
             );
             p.text(
@@ -257,15 +258,15 @@ impl WidgetHandler for Folder {
                 DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             let count_rc = win::rect(
-                rc.left + p.sc(3),
+                rc.left + p.sc(8),
                 name_rc.bottom + p.sc(4),
-                w - p.sc(6),
+                w - p.sc(16),
                 p.sc(13),
             );
             p.text(
                 &count_rc,
                 &items.len().to_string(),
-                8,
+                9,
                 false,
                 dim,
                 DT_CENTER | DT_SINGLELINE,
@@ -276,7 +277,8 @@ impl WidgetHandler for Folder {
         }
 
         // ---- развёрнутый вид: шапка + сетка плиток ----
-        self.rc_back = win::rect(rc.left + p.sc(6), rc.top + p.sc(4), p.sc(24), p.sc(28));
+        // Кнопка «‹» 24×28 выровнена по центру заголовка (top+10 + 10 = top+20).
+        self.rc_back = win::rect(rc.left + p.sc(6), rc.top + p.sc(6), p.sc(24), p.sc(28));
         p.text(
             &self.rc_back,
             "‹",
@@ -285,10 +287,11 @@ impl WidgetHandler for Folder {
             dim,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
+        // Заголовок по эталону: 12 pt/600, top+10, высота 20 (x — после кнопки «‹»).
         p.text(
-            &win::rect(rc.left + p.sc(34), rc.top + p.sc(6), w - p.sc(64), p.sc(24)),
+            &win::rect(rc.left + p.sc(34), rc.top + p.sc(10), w - p.sc(64), p.sc(20)),
             &name,
-            11,
+            12,
             true,
             fg,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,

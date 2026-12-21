@@ -110,10 +110,12 @@ impl WidgetHandler for Calendar {
         let w = rc.right - rc.left;
 
         // ---- заголовок: ‹ Декабрь 2026 › ----
+        // Заголовок: 12 pt/600, top+10, высота 20 — как у остальных карточек.
+        // Стрелки 30×26 выровнены по центру заголовка (top+7 + 13 = top+20).
         let hdr = p.sc(40);
-        self.rc_prev = win::rect(rc.left + p.sc(6), rc.top + p.sc(8), p.sc(30), p.sc(26));
+        self.rc_prev = win::rect(rc.left + p.sc(8), rc.top + p.sc(7), p.sc(30), p.sc(26));
         // Правее оставляем место под «×» панели (верхний правый угол 22×22).
-        self.rc_next = win::rect(rc.right - p.sc(60), rc.top + p.sc(8), p.sc(30), p.sc(26));
+        self.rc_next = win::rect(rc.right - p.sc(60), rc.top + p.sc(7), p.sc(30), p.sc(26));
         p.text(
             &self.rc_prev,
             "‹",
@@ -132,7 +134,7 @@ impl WidgetHandler for Calendar {
         );
         let title = format!("{} {}", MONTHS[(self.month - 1) as usize % 12], self.year);
         p.text(
-            &win::rect(rc.left + p.sc(40), rc.top + p.sc(8), w - p.sc(100), p.sc(26)),
+            &win::rect(rc.left + p.sc(40), rc.top + p.sc(10), w - p.sc(100), p.sc(20)),
             &title,
             12,
             true,
