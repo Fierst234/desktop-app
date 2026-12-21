@@ -121,6 +121,22 @@ pub fn registry() -> &'static [WidgetKind] {
             color: 0x191920,
             create: crate::widgets::tasks::Tasks::new,
         },
+        WidgetKind {
+            id: "apps",
+            title: "Приложения",
+            hint: "Запуск выбранных программ",
+            size: (220, 280),
+            color: 0x20202A,
+            create: crate::widgets::apps::Apps::new,
+        },
+        WidgetKind {
+            id: "folder",
+            title: "Папка",
+            hint: "Группа приложений (до ~10)",
+            size: (96, 96),
+            color: 0x1C2030,
+            create: crate::widgets::folder::Folder::new,
+        },
     ]
 }
 

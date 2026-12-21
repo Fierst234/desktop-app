@@ -1,16 +1,17 @@
 //! Вспомогательный слой над WinAPI: строки, цвета, шрифты, рисование, диалоги, таймеры.
 //! Все прямые вызовы WinAPI собраны здесь, чтобы код виджетов оставался простым.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, FrameRect, InvalidateRect,
-    SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DRAW_TEXT_FORMAT, FF_DONTCARE, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
-    TRANSPARENT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    FrameRect, InvalidateRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT,
+    DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HBRUSH, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -18,16 +19,21 @@ use windows::Win32::UI::Controls::Dialogs::{
     ChooseColorW, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, OFN_FILEMUSTEXIST,
     OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, GetCursorPos, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, KillTimer,
-    MB_ICONERROR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MENU_ITEM_FLAGS, MessageBoxW,
-    SetForegroundWindow, SetTimer, SetWindowTextW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL,
-    TrackPopupMenu, TPM_RETURNCMD, TPM_RIGHTBUTTON, HMENU,
+    AppendMenuW, CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, PostMessageW,
+    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, MB_ICONERROR,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MENU_ITEM_FLAGS, MessageBoxW, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_COMMAND, WM_CTLCOLOREDIT, WM_DRAWITEM, WM_ERASEBKGND, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_VISIBLE, WINDOW_EX_STYLE,
 };
 
 // ---------- строки ----------
@@ -277,6 +283,170 @@ pub fn cached_brush(rgb: u32) -> HBRUSH {
 pub fn invalidate(hwnd: HWND) {
     unsafe {
         let _ = InvalidateRect(hwnd, None, true);
+    }
+}
+
+/// Изменить размер окна, не меняя позицию и Z-порядок (без активации).
+pub fn set_window_size(hwnd: HWND, w: i32, h: i32) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            w,
+            h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+// ---------- прокси-родитель для дочерних контролов ----------
+
+const CHILD_HOST_CLASS: &str = "DESKTOPAPP_CHILD_HOST";
+
+thread_local! {
+    static CHILD_HOST_REGISTERED: Cell<bool> = Cell::new(false);
+}
+
+struct HostInfo {
+    owner: HWND,
+    bg: u32,
+}
+
+/// Уведомления (WM_COMMAND) от дочерних контролов пересылаются виджету
+/// отложенно через PostMessage: так SetFocus/DestroyWindow внутри
+/// обработчика виджета не приводят к повторному borrow его состояния.
+unsafe extern "system" fn child_host_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_NCCREATE => {
+                let cs = &*(lp.0 as *const CREATESTRUCTW);
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                LRESULT(1)
+            }
+            WM_NCDESTROY => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HostInfo;
+                if !p.is_null() {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(p));
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_COMMAND => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostInfo;
+                if !p.is_null() {
+                    let owner = (*p).owner;
+                    let _ = PostMessageW(owner, WM_COMMAND, wp, lp);
+                }
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostInfo;
+                if !p.is_null() {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    fill(hdc, &rc, (*p).bg);
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostInfo;
+                if !p.is_null() {
+                    let input = input_of((*p).bg);
+                    let hdc = HDC(wp.0 as *mut core::ffi::c_void);
+                    let _ = SetBkColor(hdc, colorref(input));
+                    let _ = SetTextColor(hdc, colorref(text_of(input)));
+                    return LRESULT(cached_brush(input).0 as isize);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_DRAWITEM => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostInfo;
+                if !p.is_null() {
+                    let dis = &mut *(lp.0 as *mut DRAWITEMSTRUCT);
+                    let bg = (*p).bg;
+                    let fg = text_of(bg);
+                    let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+                    let color = if pressed {
+                        ACCENT
+                    } else {
+                        blend(bg, fg, 0.22)
+                    };
+                    let painter = Painter {
+                        hdc: dis.hDC,
+                        dpi: dpi_of(hwnd),
+                    };
+                    painter.fill(&dis.rcItem, color);
+                    painter.text(
+                        &dis.rcItem,
+                        "✓",
+                        11,
+                        true,
+                        if pressed { DARK_TEXT } else { fg },
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+fn register_child_host_class() {
+    CHILD_HOST_REGISTERED.with(|c| {
+        if c.get() {
+            return;
+        }
+        unsafe {
+            let mut wc: WNDCLASSEXW = std::mem::zeroed();
+            wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+            wc.style = CS_HREDRAW | CS_VREDRAW;
+            wc.lpfnWndProc = Some(child_host_proc);
+            wc.hInstance = hinst();
+            let name = to_wide(CHILD_HOST_CLASS);
+            wc.lpszClassName = PCWSTR(name.as_ptr());
+            let _ = RegisterClassExW(&wc);
+        }
+        c.set(true);
+    });
+}
+
+/// Создать дочернее окно-посредник (в координатах родителя `rc`), на котором
+/// размещают EDIT/кнопки. Рисует фон `bg` и пересылает WM_COMMAND владельцу
+/// `owner` отложенно, не создавая вложенных вызовов обработчика виджета.
+pub fn create_child_host(owner: HWND, rc: &RECT, bg: u32) -> HWND {
+    register_child_host_class();
+    let info = Box::into_raw(Box::new(HostInfo { owner, bg }));
+    let class = to_wide(CHILD_HOST_CLASS);
+    let title = to_wide("");
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            rc.left,
+            rc.top,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            owner,
+            HMENU(std::ptr::null_mut()),
+            hinst(),
+            Some(info as *const core::ffi::c_void),
+        )
+        .unwrap_or_default()
     }
 }
 
