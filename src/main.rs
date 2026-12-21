@@ -67,6 +67,14 @@ const COLS_MAX: i32 = 6;
 const EN_SETFOCUS: usize = 0x0100;
 const EN_KILLFOCUS: usize = 0x0200;
 
+// ---- анимации карточек ----
+const TIMER_TICK: usize = 1;
+const TIMER_ANIM: usize = 2;
+const ANIM_TIMER_MS: u32 = 15;
+const ANIM_DURATION: f32 = 0.28;
+const GHOST_DURATION: f32 = 0.22;
+const APPEAR_SCALE: f32 = 0.65;
+
 // ---------------------------------------------------------------- App
 
 pub struct WidgetInstance {
@@ -75,6 +83,27 @@ pub struct WidgetInstance {
     pub handler: Box<dyn WidgetHandler>,
     /// База id дочерних контролов виджета.
     pub ctrl_base: usize,
+}
+
+/// Анимация живой карточки: `current` — презентационное значение (то, что рисуется),
+/// `start` — откуда стартовали, `target` — куда едем, `t` — прогресс 0..1.
+#[derive(Clone, Copy)]
+pub struct CardAnim {
+    pub id: u64,
+    pub start: RECT,
+    pub current: RECT,
+    pub target: RECT,
+    pub t: f32,
+}
+
+/// «Призрак» удалённой карточки: уменьшается и исчезает, без хит-теста.
+#[derive(Clone, Copy)]
+pub struct Ghost {
+    pub start: RECT,
+    pub current: RECT,
+    pub target: RECT,
+    pub t: f32,
+    pub color: u32,
 }
 
 pub struct PanelState {
@@ -90,6 +119,14 @@ pub struct PanelState {
     pub rmenu_target: Option<u64>,
     /// Панель временно поднята для ввода текста (фокус в EDIT).
     pub input_active: bool,
+    /// Активные анимации живых карточек.
+    pub anims: Vec<CardAnim>,
+    /// Анимации исчезновения удалённых карточек.
+    pub ghosts: Vec<Ghost>,
+    /// Таймер анимаций (id 2) запущен.
+    pub anim_running: bool,
+    /// Анимации раскладки разрешены (после первичного восстановления).
+    pub anim_ready: bool,
 }
 
 impl Default for PanelState {
@@ -104,6 +141,10 @@ impl Default for PanelState {
             rmenu_done: false,
             rmenu_target: None,
             input_active: false,
+            anims: Vec::new(),
+            ghosts: Vec::new(),
+            anim_running: false,
+            anim_ready: false,
         }
     }
 }
@@ -173,13 +214,21 @@ impl App {
         id
     }
 
-    /// Карточка виджета в клиентских координатах панели.
+    /// Карточка виджета в клиентских координатах панели (целевой прямоугольник).
     pub fn card_of(&self, id: u64) -> Option<RECT> {
         self.panel_state
             .cards
             .iter()
             .find(|(cid, _)| *cid == id)
             .map(|(_, rc)| *rc)
+    }
+
+    /// Текущий (анимируемый) прямоугольник карточки.
+    pub fn card_current(&self, id: u64) -> Option<RECT> {
+        if let Some(a) = self.panel_state.anims.iter().find(|a| a.id == id) {
+            return Some(a.current);
+        }
+        self.card_of(id)
     }
 
     /// Виджет под точкой (клиентские координаты панели).
@@ -248,6 +297,52 @@ impl App {
                 cards.push((id, win::rect(x, y, card_w, card_h)));
             }
         }
+
+        // Анимации: живые карточки едут из текущего presentation-значения в новый
+        // target (рестарт с current — прерываемость), новые появляются с 65%.
+        if self.panel_state.anim_ready {
+            let old_cards = self.panel_state.cards.clone();
+            let old_anims = self.panel_state.anims.clone();
+            let mut next: Vec<CardAnim> = Vec::new();
+            for (id, target) in &cards {
+                let prev = old_cards.iter().find(|(cid, _)| cid == id).map(|(_, rc)| *rc);
+                let anim = old_anims.iter().find(|a| a.id == *id).copied();
+                match (prev, anim) {
+                    (Some(_), Some(mut a)) => {
+                        if !rect_eq(&a.target, target) {
+                            a.start = a.current;
+                            a.target = *target;
+                            a.t = 0.0;
+                        }
+                        next.push(a);
+                    }
+                    (Some(prev), None) => {
+                        if !rect_eq(&prev, target) {
+                            next.push(CardAnim {
+                                id: *id,
+                                start: prev,
+                                current: prev,
+                                target: *target,
+                                t: 0.0,
+                            });
+                        }
+                    }
+                    (None, _) => {
+                        let start = shrink_rect(target, APPEAR_SCALE);
+                        next.push(CardAnim {
+                            id: *id,
+                            start,
+                            current: start,
+                            target: *target,
+                            t: 0.0,
+                        });
+                    }
+                }
+            }
+            self.panel_state.anims = next;
+        } else {
+            self.panel_state.anims.clear();
+        }
         self.panel_state.cards = cards;
     }
 
@@ -269,52 +364,122 @@ impl App {
             self.manager_state = manager::ManagerState::default();
         }
     }
+}
 
-    pub fn open_manager(&mut self) {
-        if let Some(h) = self.manager {
-            unsafe {
-                let _ = ShowWindow(h, SW_SHOWNORMAL);
-                let _ = SetForegroundWindow(h);
-            }
-            return;
-        }
+/// Открыть «Диспетчер виджетов» (или поднять уже открытый).
+/// Создание окна и SetForegroundWindow выполняются ВНЕ borrow `App`:
+/// они синхронно шлют сообщения другим окнам (WM_ACTIVATE панели и т. п.).
+pub fn open_manager() {
+    let existing = with_app(|app| app.manager);
+    if let Some(h) = existing {
+        win::show_window(h, true);
+        win::foreground(h);
+        return;
+    }
+    let (hinst, mw, mh) = with_app(|app| {
         let (mw, mh) = manager::manager_size();
-        let dpi = win::system_dpi();
-        let (w, h) = (win::sc(mw, dpi), win::sc(mh, dpi));
-        let (sw, sh) = win::screen_size();
-        let class = win::to_wide(MANAGER_CLASS);
-        let title = win::to_wide("");
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                PCWSTR(class.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                WS_POPUP | WS_VISIBLE,
-                sw - w - win::sc(24, dpi),
-                sh - h - win::sc(80, dpi),
-                w,
-                h,
-                None,
-                None,
-                self.hinst,
-                None,
-            )
-            .unwrap_or_default()
-        };
-        if !hwnd.0.is_null() {
-            self.manager = Some(hwnd);
-            unsafe {
-                let _ = SetForegroundWindow(hwnd);
-            }
-        }
+        (app.hinst, mw, mh)
+    });
+    let dpi = win::system_dpi();
+    let (w, h) = (win::sc(mw, dpi), win::sc(mh, dpi));
+    let (sw, sh) = win::screen_size();
+    let class = win::to_wide(MANAGER_CLASS);
+    let title = win::to_wide("");
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP | WS_VISIBLE,
+            sw - w - win::sc(24, dpi),
+            sh - h - win::sc(80, dpi),
+            w,
+            h,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default()
+    };
+    if !hwnd.0.is_null() {
+        with_app(|app| app.manager = Some(hwnd));
+        win::foreground(hwnd);
     }
 }
 
 // --------------------------------------------------- панель и виджеты
 
+fn rect_eq(a: &RECT, b: &RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+fn lerp_rect(a: &RECT, b: &RECT, t: f32) -> RECT {
+    let l = |x: i32, y: i32| x + (((y - x) as f32) * t).round() as i32;
+    RECT {
+        left: l(a.left, b.left),
+        top: l(a.top, b.top),
+        right: l(a.right, b.right),
+        bottom: l(a.bottom, b.bottom),
+    }
+}
+
+/// Уменьшить прямоугольник вокруг его центра (k — доля размера).
+fn shrink_rect(rc: &RECT, k: f32) -> RECT {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    let nw = ((w as f32) * k).round().max(1.0) as i32;
+    let nh = ((h as f32) * k).round().max(1.0) as i32;
+    let cx = (rc.left + rc.right) / 2;
+    let cy = (rc.top + rc.bottom) / 2;
+    let left = cx - nw / 2;
+    let top = cy - nh / 2;
+    RECT {
+        left,
+        top,
+        right: left + nw,
+        bottom: top + nh,
+    }
+}
+
+/// Сдвинуть прогресс живых карточек и призраков на один тик таймера.
+fn advance_anims(st: &mut PanelState) {
+    let dt = ANIM_TIMER_MS as f32 / 1000.0;
+    st.anims.retain_mut(|a| {
+        a.t = (a.t + dt / ANIM_DURATION).min(1.0);
+        a.current = lerp_rect(&a.start, &a.target, win::ease_out_cubic(a.t));
+        a.t < 1.0
+    });
+    st.ghosts.retain_mut(|g| {
+        g.t = (g.t + dt / GHOST_DURATION).min(1.0);
+        g.current = lerp_rect(&g.start, &g.target, win::ease_out_cubic(g.t));
+        g.t < 1.0
+    });
+}
+
+/// Включить таймер анимаций, если есть что анимировать, и выключить по завершении.
+fn sync_anim_timer() {
+    let (panel, need, running) = with_app(|app| {
+        let st = &app.panel_state;
+        let need = !st.anims.is_empty() || !st.ghosts.is_empty();
+        (app.panel, need, st.anim_running)
+    });
+    let Some(panel) = panel else {
+        return;
+    };
+    if need && !running {
+        win::start_timer(panel, TIMER_ANIM, ANIM_TIMER_MS);
+        with_app(|app| app.panel_state.anim_running = true);
+    } else if !need && running {
+        win::stop_timer(panel, TIMER_ANIM);
+        with_app(|app| app.panel_state.anim_running = false);
+    }
+}
+
 /// Пересчитать раскладку и разослать `on_layout` всем виджетам.
 pub fn relayout() {
     with_app(|app| app.compute_layout());
+    sync_anim_timer();
     let ids: Vec<u64> = with_app(|app| {
         app.widgets
             .iter()
@@ -416,10 +581,26 @@ pub fn remove_widget(id: u64) {
                 .map(|i| i.cfg.id == id)
                 .unwrap_or(false)
         });
-        let card = app.card_of(id).unwrap_or_default();
+        // Ghost стартует с текущего (анимируемого) прямоугольника карточки.
+        let card = app.card_current(id).unwrap_or_default();
+        let color = pos
+            .and_then(|p| app.widgets[p].try_borrow().ok().map(|i| i.cfg.color))
+            .unwrap_or(win::CARD_BG);
         let dpi = app.panel_state.dpi.max(96);
         let panel = app.panel;
         let inst = pos.map(|p| app.widgets.remove(p));
+        if inst.is_some() {
+            app.panel_state.anims.retain(|a| a.id != id);
+            if card.right > card.left && card.bottom > card.top {
+                app.panel_state.ghosts.push(Ghost {
+                    start: card,
+                    current: card,
+                    target: shrink_rect(&card, APPEAR_SCALE),
+                    t: 0.0,
+                    color,
+                });
+            }
+        }
         (inst, card, dpi, panel)
     });
     let Some(inst) = inst else {
@@ -519,29 +700,34 @@ fn contains_close(card: &RECT, x: i32, y: i32, dpi: u32) -> bool {
 // ------------------------------------------------------- отрисовка панели
 
 unsafe fn paint_panel(hwnd: HWND, hdc: HDC) {
-    let (client, dpi, acrylic, cards, widgets, hover, hover_close) = with_app(|app| {
-        let client = win::client_rect(hwnd);
-        let dpi = app.panel_state.dpi.max(96);
-        let cards = app.panel_state.cards.clone();
-        let widgets: Vec<(u64, Rc<RefCell<WidgetInstance>>, u32)> = app
-            .widgets
-            .iter()
-            .filter_map(|w| {
-                w.try_borrow()
-                    .ok()
-                    .map(|i| (i.cfg.id, Rc::clone(w), i.cfg.color))
-            })
-            .collect();
-        (
-            client,
-            dpi,
-            app.panel_state.acrylic,
-            cards,
-            widgets,
-            app.panel_state.hover,
-            app.panel_state.hover_close,
-        )
-    });
+    let (client, dpi, acrylic, cards, anims, ghosts, widgets, hover, hover_close) =
+        with_app(|app| {
+            let client = win::client_rect(hwnd);
+            let dpi = app.panel_state.dpi.max(96);
+            let cards = app.panel_state.cards.clone();
+            let anims = app.panel_state.anims.clone();
+            let ghosts = app.panel_state.ghosts.clone();
+            let widgets: Vec<(u64, Rc<RefCell<WidgetInstance>>, u32)> = app
+                .widgets
+                .iter()
+                .filter_map(|w| {
+                    w.try_borrow()
+                        .ok()
+                        .map(|i| (i.cfg.id, Rc::clone(w), i.cfg.color))
+                })
+                .collect();
+            (
+                client,
+                dpi,
+                app.panel_state.acrylic,
+                cards,
+                anims,
+                ghosts,
+                widgets,
+                app.panel_state.hover,
+                app.panel_state.hover_close,
+            )
+        });
 
     // Фолбэк: если акрил недоступен — сплошной фон панели.
     if !acrylic {
@@ -550,6 +736,12 @@ unsafe fn paint_panel(hwnd: HWND, hdc: HDC) {
 
     let radius = win::sc(win::CARD_RADIUS, dpi);
     for (id, card) in &cards {
+        // Карточка рисуется по анимируемому (presentation) прямоугольнику.
+        let card = anims
+            .iter()
+            .find(|a| a.id == *id)
+            .map(|a| a.current)
+            .unwrap_or(*card);
         if card.bottom <= client.top || card.top >= client.bottom {
             continue;
         }
@@ -568,23 +760,29 @@ unsafe fn paint_panel(hwnd: HWND, hdc: HDC) {
                 hwnd,
                 dpi,
                 cfg,
-                card: *card,
+                card,
                 ctrl_base: *ctrl_base,
                 dirty: Cell::new(false),
                 relayout: Cell::new(false),
             };
             let p = win::Painter { hdc, dpi };
             // Скругление карточки: фон, залитый виджетом, обрезается по радиусу.
-            win::clip_round(hdc, card, radius);
-            handler.on_paint(&mut ctx, &p, card);
+            win::clip_round(hdc, &card, radius);
+            handler.on_paint(&mut ctx, &p, &card);
             win::clip_reset(hdc);
             true
         } else {
             false
         };
         if !painted {
-            win::fill_rounded(hdc, card, color, radius);
+            win::fill_rounded(hdc, &card, color, radius);
         }
+    }
+
+    // Призраки удалённых карточек — поверх живых, без хит-теста.
+    for g in &ghosts {
+        let color = win::blend(g.color, win::PANEL_BG, g.t * 0.7);
+        win::fill_rounded(hdc, &g.current, color, radius);
     }
 
     // Кнопка «×» на карточке под курсором.
@@ -655,7 +853,25 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 LRESULT(0)
             }
             WM_TIMER => {
-                // Один таймер панели: рассылаем on_timer всем виджетам.
+                if wp.0 == TIMER_ANIM {
+                    // Тик анимаций карточек/призраков.
+                    let stop = with_app(|app| {
+                        let st = &mut app.panel_state;
+                        advance_anims(st);
+                        if st.anims.is_empty() && st.ghosts.is_empty() {
+                            st.anim_running = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if stop {
+                        win::stop_timer(hwnd, TIMER_ANIM);
+                    }
+                    win::invalidate(hwnd);
+                    return LRESULT(0);
+                }
+                // Общий таймер панели: рассылаем on_timer всем виджетам.
                 let ids: Vec<u64> = with_app(|app| {
                     app.widgets
                         .iter()
@@ -835,7 +1051,8 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_DESTROY => {
-                win::stop_timer(hwnd, 1);
+                win::stop_timer(hwnd, TIMER_TICK);
+                win::stop_timer(hwnd, TIMER_ANIM);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -909,7 +1126,7 @@ unsafe fn show_panel_menu(hwnd: HWND, sx: i32, sy: i32) {
         let _ = DestroyMenu(menu);
 
         match cmd {
-            1 => with_app(|app| app.open_manager()),
+            1 => open_manager(),
             98 => set_panel_visible(false),
             99 => exit_app(),
             c if c >= 10 => {
@@ -979,7 +1196,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
 
         match cmd {
-            1 => with_app(|app| app.open_manager()),
+            1 => open_manager(),
             2 => toggle_panel(),
             99 => exit_app(),
             _ => {}
@@ -1201,7 +1418,7 @@ fn main() {
         });
         // Панель живёт на слое рабочего стола — под всеми окнами.
         win::send_to_bottom(panel);
-        win::start_timer(panel, 1, 500);
+        win::start_timer(panel, TIMER_TICK, 500);
         if saved.panel.hidden {
             win::show_window(panel, false);
         }
@@ -1221,10 +1438,12 @@ fn main() {
     }
     relayout();
     save_app();
+    // После первичного восстановления раскладки включаем анимации.
+    with_app(|app| app.panel_state.anim_ready = true);
 
     // Первый запуск (нет сохранённых виджетов) — показать диспетчер.
     if with_app(|app| app.widgets.is_empty()) {
-        with_app(|app| app.open_manager());
+        open_manager();
     }
 
     // Цикл сообщений.

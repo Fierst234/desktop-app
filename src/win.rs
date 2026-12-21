@@ -203,6 +203,12 @@ pub fn foreground(hwnd: HWND) {
     }
 }
 
+/// Плавный выход кривой ease-out cubic: 1 - (1 - t)^3 (без перелёта).
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
 pub fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT {
         left: x,
