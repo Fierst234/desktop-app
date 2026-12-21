@@ -115,6 +115,9 @@ impl WidgetHandler for Tasks {
             .unwrap_or_default()
         };
 
+        // Enter в поле ввода добавляет задачу (как клик по «+»).
+        win::subclass_enter(self.edit, add_id);
+
         // Шрифт и подсказка в поле ввода.
         let font = win::make_font(dpi, 10, false, false);
         unsafe {
@@ -153,6 +156,7 @@ impl WidgetHandler for Tasks {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.btn);
             }
             if !self.edit.0.is_null() {
+                win::unsubclass_enter(self.edit);
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.edit);
             }
         }

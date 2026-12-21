@@ -31,18 +31,23 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_RETURN,
+};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetDlgCtrlID,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer,
-    PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    GetParent, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    KillTimer, PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HMENU, MB_ICONERROR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MENU_ITEM_FLAGS,
     MessageBoxW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WINDOWPOS, WNDCLASSEXW,
-    WS_CHILD, WS_VISIBLE, WINDOW_EX_STYLE, HWND_BOTTOM, SWP_NOMOVE, SWP_NOSIZE,
+    SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CHAR, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
+    WINDOWPOS, WNDCLASSEXW, WS_CHILD, WS_VISIBLE, WINDOW_EX_STYLE, HWND_BOTTOM, SWP_NOMOVE,
+    SWP_NOSIZE,
 };
 
 // ---------- строки ----------
@@ -482,6 +487,56 @@ pub fn show_window(hwnd: HWND, show: bool) {
 /// Идентификатор дочернего контрола.
 pub fn ctrl_id_of(hwnd: HWND) -> usize {
     unsafe { GetDlgCtrlID(hwnd).max(0) as usize }
+}
+
+// ---------- Enter в поле ввода ----------
+
+const SUBCLASS_ENTER_ID: usize = 1;
+
+/// Сабкласс-процедура поля ввода: Enter публикует родителю `WM_COMMAND`
+/// с id кнопки (`ref_data`) — тот же путь, что клик по «+». Borrow `App` не трогает.
+unsafe extern "system" fn enter_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    if (msg == WM_KEYDOWN && wp.0 == VK_RETURN.0 as usize) || (msg == WM_CHAR && wp.0 == 13) {
+        if let Ok(parent) = GetParent(hwnd) {
+            if !parent.0.is_null() {
+                let _ = PostMessageW(
+                    parent,
+                    WM_COMMAND,
+                    WPARAM(ref_data & 0xFFFF),
+                    LPARAM(0),
+                );
+            }
+        }
+        return LRESULT(0);
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+/// Ловить Enter в поле ввода и имитировать нажатие кнопки с id `cmd_id`.
+pub fn subclass_enter(edit: HWND, cmd_id: usize) {
+    if edit.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowSubclass(edit, Some(enter_subclass_proc), SUBCLASS_ENTER_ID, cmd_id);
+    }
+}
+
+/// Снять сабкласс Enter (перед уничтожением поля).
+pub fn unsubclass_enter(edit: HWND) {
+    if edit.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = RemoveWindowSubclass(edit, Some(enter_subclass_proc), SUBCLASS_ENTER_ID);
+    }
 }
 
 /// Запросить WM_MOUSELEAVE при уходе курсора с окна.
