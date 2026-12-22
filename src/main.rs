@@ -863,12 +863,17 @@ unsafe fn paint_panel(hwnd: HWND, hdc: HDC) {
     }
 
     // Кнопка настроек рисуется всегда в левом верхнем углу панели.
+    // Постоянная непрозрачная подложка-чип (r8): на стекле контраст иконки
+    // не гарантирован (обои произвольные).
     {
         let btn = settings_rect(dpi);
         let p = win::Painter { hdc, dpi };
-        if hover_settings {
-            p.fill_rounded(&btn, win::hover_of(win::PANEL_BG), 8);
-        }
+        let chip = if hover_settings {
+            win::hover_of(win::PANEL_BG)
+        } else {
+            win::PANEL_BG
+        };
+        p.fill_rounded(&btn, chip, 8);
         let color = if hover_settings {
             win::ACCENT
         } else {
