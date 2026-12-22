@@ -85,6 +85,26 @@ pub struct WidgetInstance {
     pub ctrl_base: usize,
 }
 
+/// Ссылка на виджет. `id` лежит рядом с `RefCell`, чтобы проверять
+/// существование/занятость виджета без borrow (у занятого виджета
+/// `try_borrow`/`try_borrow_mut` не проходят).
+pub struct WidgetRef {
+    pub id: u64,
+    inst: RefCell<WidgetInstance>,
+}
+
+impl WidgetRef {
+    pub fn try_borrow(&self) -> Result<std::cell::Ref<'_, WidgetInstance>, std::cell::BorrowError> {
+        self.inst.try_borrow()
+    }
+
+    pub fn try_borrow_mut(
+        &self,
+    ) -> Result<std::cell::RefMut<'_, WidgetInstance>, std::cell::BorrowMutError> {
+        self.inst.try_borrow_mut()
+    }
+}
+
 /// Анимация живой карточки: `current` — презентационное значение (то, что рисуется),
 /// `start` — откуда стартовали, `target` — куда едем, `t` — прогресс 0..1.
 #[derive(Clone, Copy)]
@@ -129,6 +149,9 @@ pub struct PanelState {
     pub anim_running: bool,
     /// Анимации раскладки разрешены (после первичного восстановления).
     pub anim_ready: bool,
+    /// Отложенные удаления: виджеты, чьё удаление запрошено, пока они были
+    /// заняты модальным меню/диалогом. Докручиваются в `flush_pending_removals`.
+    pub pending_removals: Vec<u64>,
 }
 
 impl Default for PanelState {
@@ -148,6 +171,7 @@ impl Default for PanelState {
             ghosts: Vec::new(),
             anim_running: false,
             anim_ready: false,
+            pending_removals: Vec::new(),
         }
     }
 }
@@ -161,7 +185,7 @@ pub struct App {
     pub panel: Option<HWND>,
     pub panel_state: PanelState,
     pub panel_cfg: config::PanelConfig,
-    pub widgets: Vec<Rc<RefCell<WidgetInstance>>>,
+    pub widgets: Vec<Rc<WidgetRef>>,
     pub next_id: u64,
     pub next_ctrl_base: usize,
     /// Запись конфига отложена: один из виджетов занят модальным меню/диалогом.
@@ -228,12 +252,15 @@ impl App {
         if self.next_ctrl_base >= CTRL_BASE_MAX {
             self.next_ctrl_base = CTRL_BASE0;
         }
-        self.widgets.push(Rc::new(RefCell::new(WidgetInstance {
-            kind,
-            cfg,
-            handler: (kind.create)(),
-            ctrl_base: base,
-        })));
+        self.widgets.push(Rc::new(WidgetRef {
+            id,
+            inst: RefCell::new(WidgetInstance {
+                kind,
+                cfg,
+                handler: (kind.create)(),
+                ctrl_base: base,
+            }),
+        }));
         if self.next_id <= id {
             self.next_id = id + 1;
         }
@@ -566,6 +593,7 @@ pub fn panel_dispatch<R>(
         relayout();
     }
     flush_pending_save();
+    flush_pending_removals();
     Some(result)
 }
 
@@ -600,14 +628,77 @@ pub fn add_widget(kind: &'static WidgetKind) {
     }
 }
 
-/// Убрать виджет с панели: `on_destroy` (дочерние контролы) + раскладка.
+/// Удалить виджет с панели. Если виджет занят модальным меню/диалогом
+/// (`try_borrow_mut` не удался), удаление не теряется, а откладывается:
+/// id попадает в `pending_removals` (без дублей) и докручивается на тике
+/// панели в `flush_pending_removals`, когда виджет освободится.
 pub fn remove_widget(id: u64) {
-    let (inst, card, dpi, panel) = with_app(|app| {
-        let pos = app.widgets.iter().position(|w| {
-            w.try_borrow()
-                .map(|i| i.cfg.id == id)
-                .unwrap_or(false)
+    enum State {
+        Missing,
+        Deferred,
+        Ready,
+    }
+    let state = with_app(|app| {
+        let Some(w) = app.widgets.iter().find(|w| w.id == id) else {
+            return State::Missing;
+        };
+        if w.try_borrow_mut().is_err() {
+            if !app.panel_state.pending_removals.contains(&id) {
+                app.panel_state.pending_removals.push(id);
+            }
+            State::Deferred
+        } else {
+            State::Ready
+        }
+    });
+    if !matches!(state, State::Ready) {
+        return;
+    }
+    remove_widget_now(id);
+}
+
+/// Докрутить отложенные удаления занятых виджетов. Вызывается на тике панели
+/// (и в конце `panel_dispatch`): уже удалённые id вычёркиваются, освободившиеся
+/// удаляются обычным путём, всё ещё занятые остаются до следующего тика.
+pub fn flush_pending_removals() {
+    loop {
+        let ready: Option<u64> = with_app(|app| {
+            if app.panel_state.pending_removals.is_empty() {
+                return None;
+            }
+            let ids: Vec<u64> = app.widgets.iter().map(|w| w.id).collect();
+            app.panel_state
+                .pending_removals
+                .retain(|id| ids.contains(id));
+            let next = app
+                .panel_state
+                .pending_removals
+                .iter()
+                .copied()
+                .find(|&id| {
+                    app.widgets
+                        .iter()
+                        .find(|w| w.id == id)
+                        .map(|w| w.try_borrow_mut().is_ok())
+                        .unwrap_or(false)
+                });
+            if let Some(id) = next {
+                app.panel_state.pending_removals.retain(|&x| x != id);
+            }
+            next
         });
+        let Some(id) = ready else {
+            break;
+        };
+        remove_widget_now(id);
+    }
+}
+
+/// Обычное удаление свободного виджета: `on_destroy` (дочерние контролы),
+/// ghost-анимация, раскладка и сохранение конфига.
+fn remove_widget_now(id: u64) {
+    let (inst, card, dpi, panel) = with_app(|app| {
+        let pos = app.widgets.iter().position(|w| w.id == id);
         // Ghost стартует с текущего (анимируемого) прямоугольника карточки.
         let card = app.card_current(id).unwrap_or_default();
         let color = pos
@@ -618,6 +709,7 @@ pub fn remove_widget(id: u64) {
         let inst = pos.map(|p| app.widgets.remove(p));
         if inst.is_some() {
             app.panel_state.anims.retain(|a| a.id != id);
+            app.panel_state.pending_removals.retain(|&x| x != id);
             if card.right > card.left && card.bottom > card.top {
                 app.panel_state.ghosts.push(Ghost {
                     start: card,
@@ -742,13 +834,13 @@ unsafe fn paint_panel(hwnd: HWND, hdc: HDC) {
             let cards = app.panel_state.cards.clone();
             let anims = app.panel_state.anims.clone();
             let ghosts = app.panel_state.ghosts.clone();
-            let widgets: Vec<(u64, Rc<RefCell<WidgetInstance>>, u32)> = app
+            let widgets: Vec<(u64, Rc<WidgetRef>, u32)> = app
                 .widgets
                 .iter()
                 .filter_map(|w| {
                     w.try_borrow()
                         .ok()
-                        .map(|i| (i.cfg.id, Rc::clone(w), i.cfg.color))
+                        .map(|i| (w.id, Rc::clone(w), i.cfg.color))
                 })
                 .collect();
             (
@@ -941,6 +1033,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     panel_dispatch(id, |ctx, h| h.on_timer(ctx));
                 }
                 flush_pending_save();
+                flush_pending_removals();
                 win::invalidate(hwnd);
                 LRESULT(0)
             }
