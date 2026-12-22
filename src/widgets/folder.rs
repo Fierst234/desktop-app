@@ -281,8 +281,8 @@ impl WidgetHandler for Folder {
         }
 
         // ---- развёрнутый вид: шапка + сетка плиток ----
-        // Кнопка «‹» 24×28 выровнена по центру заголовка (top+10 + 10 = top+20).
-        self.rc_back = win::rect(rc.left + p.sc(6), rc.top + p.sc(6), p.sc(24), p.sc(28));
+        // Кнопка «‹» 24×28 с инсетом 8 к скруглённому краю, выровнена по центру заголовка.
+        self.rc_back = win::rect(rc.left + p.sc(8), rc.top + p.sc(6), p.sc(24), p.sc(28));
         p.text(
             &self.rc_back,
             "‹",
@@ -293,7 +293,7 @@ impl WidgetHandler for Folder {
         );
         // Заголовок по эталону: 12 pt/600, top+10, высота 20 (x — после кнопки «‹»).
         p.text(
-            &win::rect(rc.left + p.sc(34), rc.top + p.sc(10), w - p.sc(64), p.sc(20)),
+            &win::rect(rc.left + p.sc(36), rc.top + p.sc(10), w - p.sc(64), p.sc(20)),
             &name,
             12,
             true,

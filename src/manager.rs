@@ -221,14 +221,14 @@ fn paint_manager(app: &mut crate::App, p: &Painter, rc: &RECT) {
     );
     let close = rect(w - p.sc(44), p.sc(8), p.sc(36), p.sc(32));
     if st.hover == Some(idx) {
-        p.fill(&close, win::blend(MANAGER_BG, DANGER, 0.35));
+        p.fill_rounded(&close, DANGER, 8);
     }
     p.text(
         &close,
         "×",
         13,
         false,
-        if st.hover == Some(idx) { DANGER } else { dim },
+        if st.hover == Some(idx) { 0xFFFFFF } else { dim },
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
     st.hits.push(Hit {
@@ -253,8 +253,9 @@ fn paint_manager(app: &mut crate::App, p: &Painter, rc: &RECT) {
         if st.hover == Some(idx) {
             p.fill(&row, hoverc);
         }
+        // «+» 16×16 r5: скруглённый акцент вместо квадрата.
         let plus = rect(p.sc(MARGIN), y + p.sc(10), p.sc(16), p.sc(16));
-        p.fill(&plus, win::ACCENT);
+        p.fill_rounded(&plus, win::ACCENT, 5);
         p.text(
             &plus,
             "+",
@@ -323,13 +324,14 @@ fn paint_manager(app: &mut crate::App, p: &Painter, rc: &RECT) {
         if row_hover {
             p.fill(&row, hoverc);
         }
+        // Свотч 14×14 r4: скруглённый образец цвета.
         let swatch = rect(
             p.sc(MARGIN),
             y + (p.sc(ROW) - p.sc(14)) / 2,
             p.sc(14),
             p.sc(14),
         );
-        p.fill(&swatch, i.cfg.color);
+        p.fill_rounded(&swatch, i.cfg.color, 4);
         p.text(
             &rect(p.sc(MARGIN) + p.sc(24), y, w - p.sc(110), p.sc(ROW)),
             &format!("{}  ·  карточка №{}", i.kind.title, wi + 1),
@@ -338,17 +340,32 @@ fn paint_manager(app: &mut crate::App, p: &Painter, rc: &RECT) {
             fg,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+        // Hover-«×» — белый крестик на DANGER (единое решение с панелью),
+        // видимый круг 18×18 r9 внутри зоны нажатия 30×28.
         if box_hover {
-            p.fill(&boxrc, win::blend(MANAGER_BG, DANGER, 0.35));
+            let diam = p.sc(18);
+            let cx = (boxrc.left + boxrc.right) / 2;
+            let cy = (boxrc.top + boxrc.bottom) / 2;
+            let circle = rect(cx - diam / 2, cy - diam / 2, diam, diam);
+            p.fill_rounded(&circle, DANGER, 9);
+            p.text(
+                &circle,
+                "×",
+                11,
+                true,
+                0xFFFFFF,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        } else {
+            p.text(
+                &boxrc,
+                "×",
+                11,
+                false,
+                dim,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
         }
-        p.text(
-            &boxrc,
-            "×",
-            11,
-            false,
-            if box_hover { DANGER } else { dim },
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
         // «×» регистрируется раньше строки — он важнее при поиске хита.
         st.hits.push(Hit {
             rc: boxrc,

@@ -941,41 +941,44 @@ unsafe fn paint_panel(hwnd: HWND, hdc: HDC) {
         win::fill_rounded(hdc, &g.current, color, radius);
     }
 
-    // Кнопка «×» на карточке под курсором.
+    // Кнопка «×» на карточке под курсором. Пока карточка в анимации (рефлоу/
+    // появление) — не рисуем, чтобы «×» не отрывался от едущей карточки.
     if let Some(hid) = hover {
-        if let Some((_, card)) = cards.iter().find(|(id, _)| *id == hid) {
-            let bg = widgets
-                .iter()
-                .find(|(id, _, _)| *id == hid)
-                .map(|(_, _, c)| *c)
-                .unwrap_or(win::CARD_BG);
-            let close = close_rect(card, dpi);
-            let p = win::Painter { hdc, dpi };
-            let diam = win::sc(18, dpi);
-            let cx = (close.left + close.right) / 2;
-            let cy = (close.top + close.bottom) / 2;
-            let circle = win::rect(cx - diam / 2, cy - diam / 2, diam, diam);
-            if hover_close {
-                p.fill_rounded(&circle, win::DANGER, 9);
-                p.text(
-                    &circle,
-                    "×",
-                    11,
-                    true,
-                    0xFFFFFF,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-            } else {
-                let fg = win::text_of(bg);
-                p.fill_rounded(&circle, win::blend(bg, fg, 0.14), 9);
-                p.text(
-                    &circle,
-                    "×",
-                    11,
-                    true,
-                    win::dim_of(bg),
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
+        if !anims.iter().any(|a| a.id == hid) {
+            if let Some((_, card)) = cards.iter().find(|(id, _)| *id == hid) {
+                let bg = widgets
+                    .iter()
+                    .find(|(id, _, _)| *id == hid)
+                    .map(|(_, _, c)| *c)
+                    .unwrap_or(win::CARD_BG);
+                let close = close_rect(card, dpi);
+                let p = win::Painter { hdc, dpi };
+                let diam = win::sc(18, dpi);
+                let cx = (close.left + close.right) / 2;
+                let cy = (close.top + close.bottom) / 2;
+                let circle = win::rect(cx - diam / 2, cy - diam / 2, diam, diam);
+                if hover_close {
+                    p.fill_rounded(&circle, win::DANGER, 9);
+                    p.text(
+                        &circle,
+                        "×",
+                        11,
+                        true,
+                        0xFFFFFF,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                } else {
+                    let fg = win::text_of(bg);
+                    p.fill_rounded(&circle, win::blend(bg, fg, 0.14), 9);
+                    p.text(
+                        &circle,
+                        "×",
+                        11,
+                        true,
+                        win::dim_of(bg),
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
             }
         }
     }

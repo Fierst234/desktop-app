@@ -273,10 +273,12 @@ impl WidgetHandler for Tasks {
             self.rows.push((rc_row, i));
         }
 
-        if items.len() > 6 && self.max_scroll > 0 {
-            // индикатор прокрутки
+        if self.max_scroll > 0 {
+            // индикатор прокрутки (как в apps::paint_grid: при любом max_scroll > 0)
             let vis = (bottom - top).max(1);
-            let thumb_h = ((bottom - top) * (bottom - top) / total).max(row_h / 2);
+            let thumb_h = ((bottom - top) * (bottom - top) / total)
+                .max(row_h / 2)
+                .min(vis);
             let thumb_y = top + self.scroll * (vis - thumb_h) / self.max_scroll.max(1);
             p.fill(
                 &win::rect(rc.right - p.sc(4), thumb_y, p.sc(2), thumb_h),
