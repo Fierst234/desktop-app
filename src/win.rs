@@ -83,6 +83,8 @@ pub const DANGER: u32 = 0xFF453A;
 /// Радиус скругления карточек в логических единицах 96 DPI.
 pub const CARD_RADIUS: i32 = 12;
 
+/// Простая luma без гаммы (не для выбора цвета текста — см. `wcag_lum`).
+#[allow(dead_code)]
 pub fn lum(rgb: u32) -> f32 {
     let ch = |shift: u32| ((rgb >> shift) & 0xFF) as f32 / 255.0;
     0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
@@ -98,9 +100,31 @@ pub fn blend(a: u32, b: u32, t: f32) -> u32 {
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
-/// Цвет текста для заданного фона (по яркости).
+/// Относительная яркость по WCAG 2.x: sRGB с гамма-коррекцией, диапазон 0..1.
+pub fn wcag_lum(rgb: u32) -> f32 {
+    let ch = |shift: u32| -> f32 {
+        let c = ((rgb >> shift) & 0xFF) as f32 / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+}
+
+/// Контраст двух цветов по WCAG 2.x: от 1 до 21.
+fn contrast(a: u32, b: u32) -> f32 {
+    let la = wcag_lum(a);
+    let lb = wcag_lum(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Цвет текста для заданного фона: из `LIGHT_TEXT` и `DARK_TEXT` выбирается
+/// тот, у которого контраст WCAG с фоном выше. Порога яркости нет.
 pub fn text_of(bg: u32) -> u32 {
-    if lum(bg) > 0.55 {
+    if contrast(DARK_TEXT, bg) > contrast(LIGHT_TEXT, bg) {
         DARK_TEXT
     } else {
         LIGHT_TEXT
