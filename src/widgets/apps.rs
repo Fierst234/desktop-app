@@ -150,7 +150,7 @@ pub fn paint_grid(
         let thumb_y = top + cur * (vis - thumb_h) / max_scroll.max(1);
         p.fill(
             &win::rect(rc.left + w - p.sc(4), thumb_y, p.sc(2), thumb_h),
-            win::blend(bg, fg, 0.3),
+            win::blend(bg, fg, 0.40),
         );
     }
     max_scroll

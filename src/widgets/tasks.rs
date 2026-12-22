@@ -220,7 +220,7 @@ impl WidgetHandler for Tasks {
             let empty_y = top + (bottom - top - empty_h) / 2;
             p.text(
                 &win::rect(left + p.sc(10), empty_y, w - p.sc(20), empty_h),
-                "Пока нет задач — добавь ниже",
+                "Нет задач — добавьте первую",
                 10,
                 false,
                 dim,
@@ -280,7 +280,7 @@ impl WidgetHandler for Tasks {
             let thumb_y = top + self.scroll * (vis - thumb_h) / self.max_scroll.max(1);
             p.fill(
                 &win::rect(rc.right - p.sc(4), thumb_y, p.sc(2), thumb_h),
-                win::blend(bg, fg, 0.3),
+                win::blend(bg, fg, 0.40),
             );
         }
     }
